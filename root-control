@@ -632,52 +632,96 @@ not_a_clone() {
     git clone $PROJECT_URL ~/root-control && ~/root-control/root-control"
 }
 
+# Like core-control: `update` only shows installed and available versions,
+# `update self` pulls a newer root-control, `update core` upgrades Heartwood;
+# each does nothing when there is nothing newer.
 cmd_update() {
     local what=${1:-check}
+    [ $# -eq 0 ] || shift
     case "$what" in
-        check) update_check ;;
-        self) update_self ;;
-        *) die "usage: root-control update [check|self]" ;;
+        check) [ $# -eq 0 ] || die "usage: root-control update [check]"; update_check ;;
+        self) [ $# -eq 0 ] || die "usage: root-control update self"; update_self ;;
+        core) cmd_upgrade "$@" ;;
+        *) die "usage: root-control update [check|self|core [--tag TAG] [--backup-db] [--sync-wait S]]" ;;
     esac
 }
 
+# installed_tag: the release tag of the installed binary, found by matching it
+# against the verified archives in ~/heartwood-download; empty if none match.
+installed_tag() {
+    [ -x "$HW" ] || return 0
+    local want f m
+    want=$(sha256sum "$HW" | awk '{print $1}')
+    for f in "$DL_ROOT"/v*/heartwood-v*.tar.gz; do
+        [ -f "$f" ] || continue
+        m=$(tar -tzf "$f" 2>/dev/null | grep -E '^(\./)?([^/]+/)?heartwood$' | head -n 1) || continue
+        [ -n "$m" ] || continue
+        if [ "$(tar -xzOf "$f" "$m" 2>/dev/null | sha256sum | awk '{print $1}')" = "$want" ]; then
+            basename -- "$(dirname -- "$f")"; return 0
+        fi
+    done
+}
+
+ver_line() { # ver_line NAME INSTALLED AVAILABLE STATE
+    local st
+    case "$4" in
+        current) st="${C_OK}current${C_0}" ;;
+        unknown) st="${C_WARN}unknown${C_0}" ;;
+        *) st="${C_WARN}$4${C_0}" ;;
+    esac
+    printf '    %-13s installed %s%-22s%s available %s%-22s%s %s\n' \
+        "$1" "$C_ACC" "$2" "$C_0" "$C_ACC" "$3" "$C_0" "$st"
+}
+
 update_check() {
-    local d behind ahead head
-    step "root-control"
+    local d head up behind upver have latest
+    step "Versions ($NET)"
     if self_repo; then
         d=$(self_dir)
         git -C "$d" fetch --quiet 2>/dev/null || warn "could not reach $(git -C "$d" remote get-url origin 2>/dev/null)"
         head=$(git -C "$d" rev-parse --short HEAD)
+        up=$(git -C "$d" rev-parse --short '@{u}')
         behind=$(git -C "$d" rev-list --count 'HEAD..@{u}')
-        ahead=$(git -C "$d" rev-list --count '@{u}..HEAD')
+        upver=$(git -C "$d" show '@{u}:root-control' 2>/dev/null | sed -n 's/^TOOL_VERSION=//p' | head -n 1)
         if [ "$behind" -gt 0 ]; then
-            warn "root-control $TOOL_VERSION ($head) is $behind commit(s) behind: run root-control update self"
+            ver_line root-control "$TOOL_VERSION ($head)" "${upver:-?} ($up)" "update available: root-control update self"
         else
-            ok "root-control $TOOL_VERSION ($head) is current"
+            ver_line root-control "$TOOL_VERSION ($head)" "${upver:-$TOOL_VERSION} ($up)" current
         fi
-        [ "$ahead" -eq 0 ] || info "$ahead local commit(s) not on GitHub"
-        [ -z "$(git -C "$d" status --porcelain --untracked-files=no)" ] || info "local changes in $d"
     else
-        info "root-control $TOOL_VERSION in $(self_dir) (not a git clone: no self update)"
+        ver_line root-control "$TOOL_VERSION" "-" "not a git clone: no self update"
     fi
-    step "Heartwood ($NET)"
-    if [ -x "$HW" ]; then info "installed: $("$HW" version 2>/dev/null | head -n1)"; else info "not installed"; fi
-    if command -v jq >/dev/null 2>&1 && command -v curl >/dev/null 2>&1; then
-        local tag; tag=$(resolve_tag latest) && info "latest release: $tag (root-control upgrade installs it; it says if you already have it)"
+    latest=$(resolve_tag latest 2>/dev/null) || latest=
+    if [ ! -x "$HW" ]; then
+        ver_line heartwood "-" "${latest:--}" "not installed: root-control install-relay"
+        return 0
+    fi
+    have=$(installed_tag)
+    if [ -z "$latest" ]; then
+        ver_line heartwood "${have:-$("$HW" version 2>/dev/null | head -n 1)}" "-" "could not list releases"
+    elif [ -z "$have" ]; then
+        ver_line heartwood "$("$HW" version 2>/dev/null | head -n 1)" "$latest" unknown
+        info "the installed binary matches no verified download; root-control update core installs $latest"
+    elif [ "$have" = "$latest" ]; then
+        ver_line heartwood "$have" "$latest" current
+    else
+        ver_line heartwood "$have" "$latest" "update available: root-control update core"
     fi
 }
 
 update_self() {
-    local d old new
+    local d old new behind
     self_repo || not_a_clone
     d=$(self_dir)
+    step "Update root-control"
+    git -C "$d" fetch --quiet || die "could not fetch from $(git -C "$d" remote get-url origin 2>/dev/null)"
+    old=$(git -C "$d" rev-parse --short HEAD)
+    behind=$(git -C "$d" rev-list --count 'HEAD..@{u}')
+    if [ "$behind" -eq 0 ]; then ok "root-control $TOOL_VERSION ($old) is current: nothing to update"; return; fi
     [ -z "$(git -C "$d" status --porcelain --untracked-files=no)" ] \
         || die "local changes in $d: commit or undo them first (git -C $d status)"
-    old=$(git -C "$d" rev-parse --short HEAD)
-    step "Update root-control"
-    git -C "$d" pull --ff-only --quiet || die "git pull failed in $d"
+    git -C "$d" merge --ff-only --quiet '@{u}' || die "cannot fast-forward $d (local commits?)"
     new=$(git -C "$d" rev-parse --short HEAD)
-    if [ "$old" = "$new" ]; then ok "already current ($old)"; return; fi
     ok "updated $old -> $new"
     git -C "$d" log --format='    %h %s' "$old..$new" | head -n 15
     # Run the new copy: it refreshes the rcontrol alias/completion and shows
@@ -737,7 +781,11 @@ _root_control() {
         forger-enable) words="--force" ;;
         allow-forger) [ "$n" -eq 2 ] && words="remove" ;;
         alias) [ "$n" -eq 1 ] && words="remove" ;;
-        update) [ "$n" -eq 1 ] && words="check self" ;;
+        update)
+            if [ "$n" -eq 1 ]; then words="check self core"
+            elif [ "${COMP_WORDS[cmd_i+1]}" = core ]; then
+                case "$prev" in --tag|--sync-wait) ;; *) words="--tag --backup-db --sync-wait" ;; esac
+            fi ;;
         doctor)
             case "$prev" in
                 --role) words="relay forger all" ;;
@@ -1440,6 +1488,9 @@ cmd_upgrade() {
     need_hw
     need_cmds curl tar sha256sum jq gpg
     tag=$(resolve_tag "$tag")
+    if [ -x "$HW" ] && [ "$(installed_tag)" = "$tag" ]; then
+        ok "Heartwood is already $tag: nothing to update"; return
+    fi
     step "Upgrade to $tag"
     info "read the release announcement first (activation heights, store layout changes)"
     local bin first
@@ -1526,7 +1577,7 @@ Manage:
                               follow relay + forger logs (or one role); with LINES,
                               print the last LINES lines and exit
   start|stop|restart [relay|forger|all]
-  upgrade [--tag TAG] [--backup-db] [--sync-wait SECONDS]
+  upgrade [...]               the same as update core
   log-level [LEVEL] [--file|--all] [--no-restart]
                               show or set the log level (console = what logs
                               shows; --file = the file the doctor reads)
@@ -1538,8 +1589,10 @@ Manage:
   doctor [ARGS]               heartwood doctor --network $NET [ARGS]
 
 root-control itself:
-  update [check|self]         check for a newer root-control and Heartwood release /
-                              update this git clone of root-control (git pull)
+  update [check]              installed and available root-control and Heartwood versions
+  update self                 update root-control (git pull) if there is a newer version
+  update core [--tag TAG] [--backup-db] [--sync-wait SECONDS]
+                              upgrade Heartwood if there is a newer release
   alias [remove]              add (or remove) the rcontrol alias and tab completion
                               in ~/.bashrc; done automatically on a terminal run
 
