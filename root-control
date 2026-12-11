@@ -4,7 +4,7 @@
 #
 # Runs as the node's own (non-root) user on Linux x86-64. Follows
 # docs.iceroot.com/network/run-a-testnet-node and /network/validators
-# (checked 2026-12-07 against release v0.1.0-testnet.1).
+# (checked 2026-12-11 against release v0.1.0-testnet.3).
 #
 # Rules this script keeps:
 #   - refuses to run as root;
@@ -80,6 +80,8 @@ load_network() {
             # of the signed SHA256SUMS. Format: TAG FILE SHA256.
             PINNED_SHA256="
 v0.1.0-testnet.1 heartwood-v0.1.0-testnet.1-x86_64-unknown-linux-gnu.tar.gz 175df53d4bd6edc99a5b03113a1c7dbb6080a244489537d04401b98cb9c36665
+v0.1.0-testnet.2 heartwood-v0.1.0-testnet.2-x86_64-unknown-linux-gnu.tar.gz b27267f14f9f1b661a3aac151e94bcfd0398ecafa42ade55abcfa8828dfce38e
+v0.1.0-testnet.3 heartwood-v0.1.0-testnet.3-x86_64-unknown-linux-gnu.tar.gz 5fcf203650181929733fc86ca5a41579be0ee62e17359aa49d8bbb542ae69956
 v0.1.0-testnet.1 join-bundle.tar.gz a164f30c60df86c4a9bd5d5814807d8985079257c87b3b030502e7b45a877a44
 "
             SEEDS_JSON='{
@@ -481,19 +483,25 @@ install_unit() {
     u=$(unit_name "$role"); f=$UNIT_DIR/$u
     plain_path "$pass" || die "passphrase path $pass must be a plain absolute path"
     if [ ! -f "$f" ]; then
-        "$HW" service install --role "$role" --network "$NET" | sed 's/^/    /'
+        # From v0.1.0-testnet.3 service install writes the passphrase file into
+        # ExecStart itself; older releases need the docs' sed below.
+        if grep -q -- '--passphrase-file' <<<"$("$HW" service install --help 2>/dev/null)"; then
+            "$HW" service install --role "$role" --network "$NET" --passphrase-file "$pass" | sed 's/^/    /'
+        else
+            "$HW" service install --role "$role" --network "$NET" | sed 's/^/    /'
+        fi
     fi
     [ -f "$f" ] || die "service install did not write $f"
-    if ! grep -q '^ExecStart=.*--passphrase-file=' "$f"; then
+    if ! grep -q '^ExecStart=.*--passphrase-file[= ]' "$f"; then
         sed -i "s|^\(ExecStart=.* --network=$NET\)\$|\1 --passphrase-file=$pass|" "$f"
     fi
-    grep -q "^ExecStart=.* --passphrase-file=$pass\$" "$f" \
+    grep -q "^ExecStart=.* --passphrase-file[= ]$pass\$" "$f" \
         || die "could not add --passphrase-file to $f (ExecStart format changed?): check it by hand"
     if command -v systemd-analyze >/dev/null 2>&1; then
         systemd-analyze --user verify "$f" 2>&1 | sed 's/^/    systemd-analyze: /' || true
     fi
     systemctl --user daemon-reload
-    ok "$u ready ($(grep '^ExecStart=' "$f" | sed 's/--passphrase-file=.*/--passphrase-file=<file>/'))"
+    ok "$u ready ($(grep '^ExecStart=' "$f" | sed -E 's/--passphrase-file[= ].*/--passphrase-file <file>/'))"
 }
 
 ensure_linger() {
@@ -642,7 +650,7 @@ cmd_update() {
         check) [ $# -eq 0 ] || die "usage: root-control update [check]"; update_check ;;
         self) [ $# -eq 0 ] || die "usage: root-control update self"; update_self ;;
         core) cmd_upgrade "$@" ;;
-        *) die "usage: root-control update [check|self|core [--tag TAG] [--backup-db] [--sync-wait S]]" ;;
+        *) die "usage: root-control update [check|self|core [--tag TAG] [--backup-db] [--sync-wait S] [--rollback]]" ;;
     esac
 }
 
@@ -650,7 +658,9 @@ cmd_update() {
 # against the verified archives in ~/heartwood-download; empty if none match.
 installed_tag() {
     [ -x "$HW" ] || return 0
-    local want f m
+    local want f m stamp
+    stamp=$("$HW" version --verbose 2>/dev/null | sed -n 's/^release: //p' | head -n 1)
+    if [[ $stamp =~ ^v[0-9A-Za-z.+-]+$ ]]; then printf '%s' "$stamp"; return 0; fi
     want=$(sha256sum "$HW" | awk '{print $1}')
     for f in "$DL_ROOT"/v*/heartwood-v*.tar.gz; do
         [ -f "$f" ] || continue
@@ -691,6 +701,22 @@ update_check() {
     else
         ver_line root-control "$TOOL_VERSION" "-" "not a git clone: no self update"
     fi
+    if hw_has_update; then
+        local j inst newest low avail
+        if j=$("$HW" update --check --network "$NET" --json 2>/dev/null) && [ -n "$j" ]; then
+            inst=$(jq -r '.installed // empty' <<<"$j"); newest=$(jq -r '.newest // empty' <<<"$j")
+            low=$(jq -r '.lowest_supported // empty' <<<"$j"); avail=$(jq -r '.update_available' <<<"$j")
+            if [ "$avail" = true ]; then
+                ver_line heartwood "$inst" "$newest" "update available: root-control update core"
+            else
+                ver_line heartwood "$inst" "$newest" current
+            fi
+            [ -z "$low" ] || info "lowest supported Heartwood release: $low (from the signed channel)"
+        else
+            ver_line heartwood "$(installed_tag)" "-" "could not check (heartwood update --check failed)"
+        fi
+        return 0
+    fi
     latest=$(resolve_tag latest 2>/dev/null) || latest=
     if [ ! -x "$HW" ]; then
         ver_line heartwood "-" "${latest:--}" "not installed: root-control install-relay"
@@ -706,8 +732,12 @@ update_check() {
         ver_line heartwood "$have" "$latest" current
     else
         ver_line heartwood "$have" "$latest" "update available: root-control update core"
+        info "this release has no 'heartwood update': update core installs $latest by hand once"
     fi
 }
+
+# hw_has_update: the installed binary has `heartwood update` (v0.1.0-testnet.3+).
+hw_has_update() { [ -x "$HW" ] && "$HW" update --help >/dev/null 2>&1; }
 
 update_self() {
     local d old new behind
@@ -769,7 +799,7 @@ _root_control() {
         install-relay|install|install-forger-host)
             [ "$prev" = --tag ] || words="--tag" ;;
         upgrade)
-            case "$prev" in --tag|--sync-wait) ;; *) words="--tag --backup-db --sync-wait" ;; esac ;;
+            case "$prev" in --tag|--sync-wait) ;; *) words="--tag --backup-db --sync-wait --rollback" ;; esac ;;
         status) words="--doctor" ;;
         logs) words="relay forger first" ;;
         start|stop|restart) [ "$n" -eq 1 ] && words="relay forger all" ;;
@@ -784,7 +814,7 @@ _root_control() {
         update)
             if [ "$n" -eq 1 ]; then words="check self core"
             elif [ "${COMP_WORDS[cmd_i+1]}" = core ]; then
-                case "$prev" in --tag|--sync-wait) ;; *) words="--tag --backup-db --sync-wait" ;; esac
+                case "$prev" in --tag|--sync-wait) ;; *) words="--tag --backup-db --sync-wait --rollback" ;; esac
             fi ;;
         doctor)
             case "$prev" in
@@ -1473,19 +1503,99 @@ cmd_stop() {
 
 cmd_restart() { cmd_stop "${1:-all}"; cmd_start "${1:-all}"; }
 
+# stop_first_start: the transient first-start forger is not a unit heartwood
+# update knows; stop it before an upgrade (refused once it has signed).
+stop_first_start() {
+    local first; first=$(unit_name "$FIRST_UNIT_ROLE")
+    if systemctl --user is-active --quiet "$first" 2>/dev/null; then
+        [ "$(record_state)" = none ] || die "the first-start forger has written a signing record: run forger-enable before upgrading"
+        systemctl --user stop "$first"
+        warn "stopped the first-start forger; run root-control forger-first-start again after the upgrade"
+    fi
+}
+
+# upgrade_native TAG BACKUP_DB SYNC_WAIT ROLLBACK: from v0.1.0-testnet.3 on,
+# `heartwood update` downloads, checks the ML-DSA-65 signed release and the
+# signed channel, swaps the binary (keeping heartwood.prev) and restarts the
+# running roles in the safe order. It never starts a forger that was stopped.
+upgrade_native() {
+    local tag=$1 backup_db=$2 sync_wait=$3 rollback=$4 j avail inst newest rc=0
+    local args=(--network "$NET")
+    [ "$YES" = 1 ] && args+=(--yes)
+    if [ "$rollback" = 1 ]; then
+        step "Roll Heartwood back to heartwood.prev"
+        stop_first_start
+        "$HW" update "${args[@]}" --rollback --restart || rc=$?
+        [ "$rc" = 0 ] || die "heartwood update --rollback exited $rc"
+        info "check every role: a forger that was stopped stays stopped (root-control status)"
+        return
+    fi
+    if [ "$tag" = latest ]; then
+        j=$("$HW" update --check --network "$NET" --json) || die "heartwood update --check failed"
+        inst=$(jq -r '.installed // empty' <<<"$j"); newest=$(jq -r '.newest // empty' <<<"$j")
+        avail=$(jq -r '.update_available' <<<"$j")
+        if [ "$avail" != true ]; then ok "Heartwood is already $inst: nothing to update"; return; fi
+        step "Update Heartwood $inst -> $newest"
+    else
+        [[ $tag =~ ^v[0-9A-Za-z.+-]+$ ]] || die "bad release tag '$tag'"
+        inst=$(installed_tag)
+        if [ "$inst" = "$tag" ]; then ok "Heartwood is already $tag: nothing to update"; return; fi
+        step "Update Heartwood ${inst:-?} -> $tag"
+        args+=(--to "$tag")
+    fi
+    info "read the release announcement first (activation heights, store layout changes)"
+    stop_first_start
+    if [ "$backup_db" = 1 ]; then
+        # update has no database copy: stop, copy, update without restart, start.
+        local forger_ran=0 b
+        if unit_exists forger && systemctl --user is-active --quiet "$(unit_name forger)"; then forger_ran=1; fi
+        confirm "    Stop the node(s), copy the database, replace the binary and start again?" || die "stopped"
+        role_stop forger
+        role_stop relay
+        if [ -d "$DATA_DIR/database" ]; then
+            b=$HOME/heartwood-database-backup-$NET-$(date -u +%Y%m%dT%H%M%SZ)
+            info "copying the database to $b (can take a while)"
+            cp -a "$DATA_DIR/database" "$b"
+            ok "database copy in $b"
+        fi
+        "$HW" update "${args[@]}" --yes --no-restart || rc=$?
+        [ "$rc" = 0 ] || warn "heartwood update exited $rc: starting the relay on the binary in place"
+        if unit_exists relay; then
+            role_start relay
+            wait_api 300 || warn "relay API did not come up: root-control logs relay"
+            if wait_synced "$sync_wait"; then
+                ok "relay synced"
+                [ "$forger_ran" = 0 ] || role_start forger
+            else
+                warn "relay not synced after ${sync_wait}s: start the forger once it is (root-control start forger)"
+            fi
+            check_chain || true
+        fi
+        [ "$rc" = 0 ] || die "update failed; the node runs $("$HW" version 2>/dev/null)"
+    else
+        "$HW" update "${args[@]}" --restart --sync-timeout "${sync_wait}s" || rc=$?
+        [ "$rc" = 0 ] || die "heartwood update exited $rc (a forger it left stopped stays stopped: root-control status)"
+        check_chain || true
+    fi
+    ok "Heartwood $(installed_tag) installed (previous binary kept as $HW.prev)"
+}
+
 cmd_upgrade() {
-    local tag=latest backup_db=0 sync_wait=900
+    local tag=latest backup_db=0 sync_wait=900 rollback=0
     while [ $# -gt 0 ]; do
         case "$1" in
-            --tag) tag=${2:?}; shift 2 ;;
+            --tag|--to) tag=${2:?}; shift 2 ;;
             --backup-db) backup_db=1; shift ;;
             --sync-wait) sync_wait=${2:?}; shift 2 ;;
-            *) die "upgrade: unknown option $1" ;;
+            --rollback) rollback=1; shift ;;
+            *) die "update core: unknown option $1" ;;
         esac
     done
     [[ $sync_wait =~ ^[0-9]+$ ]] || die "--sync-wait needs seconds"
     need_linux
     need_hw
+    if hw_has_update; then upgrade_native "$tag" "$backup_db" "$sync_wait" "$rollback"; return; fi
+    [ "$rollback" = 0 ] || die "--rollback needs a binary with 'heartwood update' (v0.1.0-testnet.3 or later)"
     need_cmds curl tar sha256sum jq gpg
     tag=$(resolve_tag "$tag")
     if [ -x "$HW" ] && [ "$(installed_tag)" = "$tag" ]; then
@@ -1493,18 +1603,13 @@ cmd_upgrade() {
     fi
     step "Upgrade to $tag"
     info "read the release announcement first (activation heights, store layout changes)"
-    local bin first
+    local bin
     get_binary "$tag"; bin=$NEW_BIN
     if cmp -s "$bin" "$HW"; then ok "$HW is already $tag"; return; fi
     info "current $("$HW" version)  ->  new $("$bin" version)"
     confirm "    Stop the node(s), replace the binary and start again?" || die "stopped"
 
-    first=$(unit_name "$FIRST_UNIT_ROLE")
-    if systemctl --user is-active --quiet "$first" 2>/dev/null; then
-        [ "$(record_state)" = none ] || die "the first-start forger has written a signing record: run forger-enable before upgrading"
-        systemctl --user stop "$first"
-        warn "stopped the first-start forger; run root-control forger-first-start again after the upgrade"
-    fi
+    stop_first_start
     role_stop forger
     role_stop relay
     if [ "$backup_db" = 1 ] && [ -d "$DATA_DIR/database" ]; then
@@ -1591,8 +1696,10 @@ Manage:
 root-control itself:
   update [check]              installed and available root-control and Heartwood versions
   update self                 update root-control (git pull) if there is a newer version
-  update core [--tag TAG] [--backup-db] [--sync-wait SECONDS]
-                              upgrade Heartwood if there is a newer release
+  update core [--tag TAG] [--backup-db] [--sync-wait SECONDS] [--rollback]
+                              upgrade Heartwood if there is a newer release (with
+                              'heartwood update' from v0.1.0-testnet.3 on); --rollback
+                              puts the previous binary back
   alias [remove]              add (or remove) the rcontrol alias and tab completion
                               in ~/.bashrc; done automatically on a terminal run
 
