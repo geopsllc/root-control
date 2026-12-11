@@ -8,7 +8,9 @@ official guides,
 [Validators](https://docs.iceroot.com/network/validators). Both were checked on
 2026-12-11 against release `v0.1.0-testnet.3`.
 
-- **Networks:** testnet (chain id 17668). Mainnet is a placeholder that refuses
+- **Networks:** testnet (chain id 17668), Heartwood `v0.1.0-testnet.3` or
+  later: the first release with `heartwood update`. Older releases are refused;
+  upgrade one by hand once, as the docs describe. Mainnet is a placeholder that refuses
   to run until its release, genesis and seeds are published (planned
   2027-02-05). Fill in the `mainnet)` profile in `load_network()` then.
 - **Layouts:** relay and forger on one box (the default), or on separate hosts.
@@ -27,7 +29,7 @@ official guides,
   - `SHA256SUMS` must carry a good GPG signature from the pinned IceRoot release
     key `53D39696212AC109D478F9E1F97F54EADC7EA44B`. The check uses a throwaway
     keyring, so your own GPG setup is not touched.
-  - Each archive must match `SHA256SUMS`. For `v0.1.0-testnet.1` to `.3` it must also
+  - Each archive must match `SHA256SUMS`. For `v0.1.0-testnet.3` it must also
     match the hashes pinned from the docs.
   - The binary must report `features: none`.
 - The script refuses archives that contain links, absolute paths or `..`.
@@ -83,19 +85,16 @@ rcontrol update core
 - `update core [--tag TAG] [--backup-db] [--sync-wait S] [--rollback]`
   upgrades Heartwood, but only if the newest release (or `--tag`) is not the
   one installed.
-  - **From `v0.1.0-testnet.3` on** it hands the work to Heartwood's own
-    `heartwood update`. That checks the signed release channel and the
-    ML-DSA-65 signature, swaps the binary and keeps the old one as
-    `heartwood.prev`. It then restarts the running roles in the safe order:
-    forger, relay, wait for sync, forger. It never starts a forger that was
-    stopped. `--backup-db` stops the node, copies the database and then
-    updates, because `heartwood update` has no database copy. `--rollback`
-    puts `heartwood.prev` back.
-  - **On `v0.1.0-testnet.1` or `.2`**, which have no `heartwood update`, it
-    installs the new release by hand once, as the docs say: a GPG-verified
-    download, then the stop, replace and start steps under Manage.
-  - Either way, it stops a running first-start forger first, and refuses if
-    that forger has already signed.
+  It hands the work to Heartwood's own `heartwood update`. That checks the
+  signed release channel and the ML-DSA-65 signature, swaps the binary and
+  keeps the old one as `heartwood.prev`. It then restarts the running roles in
+  the safe order: forger, relay, wait for sync, forger. It never starts a
+  forger that was stopped.
+  - `--backup-db` stops the node, copies the database and then updates,
+    because `heartwood update` has no database copy.
+  - `--rollback` puts `heartwood.prev` back.
+  - It stops a running first-start forger first, and refuses if that forger
+    has already signed.
 
 The server needs `git curl tar sha256sum jq gpg` and systemd. On Debian or Ubuntu:
 
@@ -120,7 +119,7 @@ root-control install-relay
 3. Puts the verified join bundle into `~/.config/heartwood/testnet/crypto`, after checking that `exceptions.json` is `{}`.
 4. Writes `peers.json` with the three seeds.
 5. Creates the node key and its 0600 passphrase file, then runs `heartwood config node-key`.
-6. Runs `heartwood service install --role relay --passphrase-file` (on releases before `v0.1.0-testnet.3`, it adds `--passphrase-file` to ExecStart itself), then runs `systemctl --user enable --now heartwood-testnet-relay.service`.
+6. Runs `heartwood service install --role relay --passphrase-file`, then runs `systemctl --user enable --now heartwood-testnet-relay.service`.
 7. Enables linger.
 8. After you confirm, runs `ufw allow 17668/tcp`. Port 17669 is never opened.
 9. Waits for the API and checks the genesis hash and chain id.
@@ -221,7 +220,7 @@ consensus keys off relay-only hosts.
 | `status [--doctor]` | Unit states, height, target, stage, synced, finalized height, genesis and chain id check, relay and forger status, signing record, and a doctor brief. The brief lists failures and warnings that aren't hidden, and leaves out UNKNOWN results: most are checks the doctor can't run as the node's user. `--doctor` prints the full doctor output |
 | `logs [relay\|forger\|first] [LINES]` | Follows the logs live, like `tail -f`: with no role, the relay, forger and first-start logs in one stream; with a role, only that one. Every line starts with its role, `[relay]`, `[forger]`, `[forger-first]` or `[systemd]` (coloured on a terminal), in place of the journal's date and host. Heartwood's own timestamp follows the label. Add a number to print the last LINES lines and exit instead. Reads the journal, or `~/.local/state/heartwood/<net>/*-current.log` without systemd |
 | `start\|stop\|restart [relay\|forger\|all]` | Start order is relay, then forger. Stop order is forger, then relay |
-| `update core [--tag TAG] [--backup-db] [--sync-wait S] [--rollback]` (or `upgrade`) | Does nothing if that release is already installed. From `v0.1.0-testnet.3` on it runs `heartwood update --restart` (see Update). On older releases: a verified download, then stop forger, stop relay, optionally copy the database, replace the binary, start the relay, wait for sync, start the forger |
+| `update core [--tag TAG] [--backup-db] [--sync-wait S] [--rollback]` (or `upgrade`) | Does nothing if that release is already installed. Otherwise runs `heartwood update --restart`, or with `--backup-db` stops the node, copies the database, updates and starts the relay, then the forger after sync (see Update) |
 | `backup [DIR]` | A 0600 tarball of the key files, `node-key.json`, `validators.json`, `app.json`, `peers.json`, `.env` and `crypto/`, written to `~/heartwood-backups` |
 | `log-level [LEVEL] [--file\|--all] [--no-restart]` | With no level, shows both levels. With a level, it sets the console level, which is what `logs` shows. `--file` sets instead the `-current.log` level, which the doctor reads; keep it at `info` or `debug`. `--all` sets both. It then offers to restart the running relay and forger so the level takes effect. Levels: debug, info, notice, warning, error, critical, alert, emergency |
 | `doctor-ignore [CHECK...] [--remove]` | A per-host list of doctor checks whose warnings `status` leaves out, such as `host.resources` on a small test VM. Failures are always shown. With no check, it lists the hidden ones |
@@ -261,7 +260,7 @@ Pass `--yes` to answer yes to every prompt.
 Version 0.1, testnet only.
 
 - **Tested:** shellcheck; a throwaway amd64 Ubuntu 24.04 container with the
-  real `v0.1.0-testnet.1` release; and a real Ubuntu server running the whole
+  real `v0.1.0-testnet.1` release (before older releases were dropped); and a real Ubuntu server running the whole
   relay path (`install-relay` with systemd, linger and ufw, then `status`,
   `logs`, `log-level`, `restart`, `node-id`, `backup`, `doctor-ignore`, the
   alias, `update`, `update self`, and `update core` when the newest release
