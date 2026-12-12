@@ -700,7 +700,10 @@ update_check() {
             else
                 ver_line heartwood "$inst" "$newest" current
             fi
-            [ -z "$low" ] || info "lowest supported Heartwood release: $low (from the signed channel)"
+            if [ -n "$low" ] && [ -n "$inst" ] && [ "$inst" != "$low" ] \
+               && [ "$(printf '%s\n' "$inst" "$low" | sort -V | head -n 1)" = "$inst" ]; then
+                warn "Heartwood $inst is below the network's lowest supported release $low: root-control update core"
+            fi
             hw_supported || info "root-control needs $MIN_TAG or later: root-control update core"
         else
             ver_line heartwood "$(installed_tag)" "-" "could not check (heartwood update --check failed)"
