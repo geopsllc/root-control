@@ -4,7 +4,7 @@
 #
 # Runs as the node's own (non-root) user on Linux x86-64. Follows
 # docs.iceroot.com/network/run-a-testnet-node and /network/validators
-# (checked 2026-12-11 against release v0.1.0-testnet.3).
+# (checked 2026-12-12 against release v0.1.0-testnet.7).
 #
 # Rules this script keeps:
 #   - refuses to run as root;
@@ -74,14 +74,17 @@ load_network() {
             ADDR_HRP=tice
             GENESIS=355df584875be7a1f2d5c581afc3e6cb161e70fc9ea114922336139c16a9f454
             SIGNING_FPR=53D39696212AC109D478F9E1F97F54EADC7EA44B
-            # The oldest supported release: the first with `heartwood update`.
-            MIN_TAG=v0.1.0-testnet.3
+            # The oldest supported release: the first whose service install
+            # takes --never-signed (and that has `heartwood update`).
+            MIN_TAG=v0.1.0-testnet.5
             # The release that carries the join bundle (genesis + exceptions).
             JOIN_TAG=v0.1.0-testnet.3
             # Hashes pinned from the docs and release notes, checked on top
             # of the signed SHA256SUMS. Format: TAG FILE SHA256.
             PINNED_SHA256="
-v0.1.0-testnet.3 heartwood-v0.1.0-testnet.3-x86_64-unknown-linux-gnu.tar.gz 5fcf203650181929733fc86ca5a41579be0ee62e17359aa49d8bbb542ae69956
+v0.1.0-testnet.5 heartwood-v0.1.0-testnet.5-x86_64-unknown-linux-gnu.tar.gz 732cc934e6d6ea0aedab4b67feff2cf053f7c68af6d9cec173778d9d2feeed9e
+v0.1.0-testnet.6 heartwood-v0.1.0-testnet.6-x86_64-unknown-linux-gnu.tar.gz da29d8f809dad607c6c1398e622c0dd3fb7c41cc8946cb302e1f765c754ae46d
+v0.1.0-testnet.7 heartwood-v0.1.0-testnet.7-x86_64-unknown-linux-gnu.tar.gz d7a76148d20c04b726f28d53ea7cb28f722c15aa43338894752e0bf3a92117ea
 v0.1.0-testnet.3 join-bundle.tar.gz a164f30c60df86c4a9bd5d5814807d8985079257c87b3b030502e7b45a877a44
 "
             SEEDS_JSON='{
@@ -145,7 +148,6 @@ pick_pass() {
 }
 
 unit_name() { printf '%s-%s-%s.service' "$TOKEN" "$NET" "$1"; }
-FIRST_UNIT_ROLE=forger-first   # transient unit for the --never-signed run
 
 state_get() { # state_get KEY
     [ -f "$STATE_FILE" ] || return 0
@@ -371,8 +373,8 @@ get_binary() {
     verbose=$("$ex/$member" version --verbose 2>/dev/null) || die "the heartwood in $asset does not run here"
     grep -qx 'features: none' <<<"$verbose" \
         || die "the heartwood in $asset does not report 'features: none': not a release build for this network"
-    "$ex/$member" update --help >/dev/null 2>&1 \
-        || die "$tag has no 'heartwood update': releases older than $MIN_TAG are not supported"
+    hw_supported "$ex/$member" \
+        || die "$tag lacks 'heartwood update' or 'service install --never-signed': releases older than $MIN_TAG are not supported"
     ok "binary $(head -n 1 <<<"$verbose"), features: none"
     NEW_BIN=$ex/$member
 }
@@ -481,21 +483,23 @@ unit_exists() { [ -f "$UNIT_DIR/$(unit_name "$1")" ]; }
 unit_active() { systemctl --user is-active --quiet "$(unit_name "$1")" 2>/dev/null; }
 
 # install_unit ROLE PASSFILE: heartwood service install + --passphrase-file.
-install_unit() {
-    local role=$1 pass=$2 u f
+install_unit() { # install_unit ROLE PASSFILE [rewrite] [SERVICE-INSTALL ARGS...]
+    local role=$1 pass=$2 u f rewrite=0
+    shift 2
+    if [ "${1:-}" = rewrite ]; then rewrite=1; shift; fi
     u=$(unit_name "$role"); f=$UNIT_DIR/$u
     plain_path "$pass" || die "passphrase path $pass must be a plain absolute path"
-    if [ ! -f "$f" ]; then
-        "$HW" service install --role "$role" --network "$NET" --passphrase-file "$pass" | sed 's/^/    /'
+    if [ ! -f "$f" ] || [ "$rewrite" = 1 ]; then
+        "$HW" service install --role "$role" --network "$NET" --passphrase-file "$pass" "$@" 2>&1 | sed 's/^/    /'
     fi
     [ -f "$f" ] || die "service install did not write $f"
-    grep -q "^ExecStart=.* --passphrase-file[= ]$pass\$" "$f" \
+    grep -q "^ExecStart=.* --passphrase-file[= ]$pass\( \|\$\)" "$f" \
         || die "$f does not start with --passphrase-file $pass: move it away and run this again"
     if command -v systemd-analyze >/dev/null 2>&1; then
         systemd-analyze --user verify "$f" 2>&1 | sed 's/^/    systemd-analyze: /' || true
     fi
     systemctl --user daemon-reload
-    ok "$u ready ($(grep '^ExecStart=' "$f" | sed -E 's/--passphrase-file[= ].*/--passphrase-file <file>/'))"
+    ok "$u ready ($(grep '^ExecStart=' "$f" | sed -E 's/--passphrase-file[= ][^ ]+/--passphrase-file <file>/'))"
 }
 
 ensure_linger() {
@@ -697,6 +701,7 @@ update_check() {
                 ver_line heartwood "$inst" "$newest" current
             fi
             [ -z "$low" ] || info "lowest supported Heartwood release: $low (from the signed channel)"
+            hw_supported || info "root-control needs $MIN_TAG or later: root-control update core"
         else
             ver_line heartwood "$(installed_tag)" "-" "could not check (heartwood update --check failed)"
         fi
@@ -711,8 +716,17 @@ update_check() {
     fi
 }
 
-# hw_has_update: the installed binary has `heartwood update` ($MIN_TAG or later).
+# hw_has_update: the installed binary has `heartwood update` (testnet.3 or later),
+# so update core can bring it up to date.
 hw_has_update() { [ -x "$HW" ] && "$HW" update --help >/dev/null 2>&1; }
+
+# hw_supported [BIN]: the binary is $MIN_TAG or later: it has `heartwood
+# update` and its service install takes --never-signed.
+hw_supported() {
+    local b=${1:-$HW}
+    [ -x "$b" ] && "$b" update --help >/dev/null 2>&1 \
+        && grep -q -- '--never-signed' <<<"$("$b" service install --help 2>/dev/null)"
+}
 
 update_self() {
     local d old new behind
@@ -766,7 +780,7 @@ _root_control() {
         COMPREPLY=($(compgen -W "testnet mainnet" -- "$cur")); return 0
     fi
     if [ -z "$cmd" ]; then
-        COMPREPLY=($(compgen -W "check install-relay install-forger-host node-id allow-forger consensus-key keys configure-forger forger-first-start forger-enable status logs log-level start stop restart upgrade backup fix-perms doctor doctor-ignore update alias help version --network --yes --help --version" -- "$cur"))
+        COMPREPLY=($(compgen -W "check install-relay install-forger-host node-id allow-forger consensus-key keys configure-forger forger-enable status logs log-level start stop restart upgrade backup fix-perms doctor doctor-ignore update alias help version --network --yes --help --version" -- "$cur"))
         return 0
     fi
     local n=$((COMP_CWORD - cmd_i)) words=''
@@ -776,14 +790,14 @@ _root_control() {
         upgrade)
             case "$prev" in --tag|--sync-wait) ;; *) words="--tag --backup-db --sync-wait --rollback" ;; esac ;;
         status) words="--doctor" ;;
-        logs) words="relay forger first" ;;
+        logs) words="relay forger" ;;
         start|stop|restart) [ "$n" -eq 1 ] && words="relay forger all" ;;
         log-level) words="debug info notice warning error critical alert emergency --file --all --no-restart" ;;
         doctor-ignore)
             words="--remove $("$HOME/.local/bin/heartwood" doctor checks 2>/dev/null | awk '{print $1}')" ;;
         configure-forger)
             case "$prev" in --address|--relay) ;; *) words="--address --relay --force" ;; esac ;;
-        forger-enable) words="--force" ;;
+        forger-enable) words="--never-signed --force" ;;
         allow-forger) [ "$n" -eq 2 ] && words="remove" ;;
         alias) [ "$n" -eq 1 ] && words="remove" ;;
         update)
@@ -1064,7 +1078,7 @@ cmd_configure_forger() {
 
     step "Next"
     if [ "$(record_state)" = none ]; then
-        info "first start (validator never signed on $NET): root-control forger-first-start"
+        info "validator never signed on $NET: root-control forger-enable --never-signed"
     else
         info "a signing record exists: root-control forger-enable"
     fi
@@ -1092,67 +1106,62 @@ cmd_allow_forger() {
     fi
 }
 
-cmd_forger_first_start() {
+# forger-enable [--never-signed] [--force]: the forger's systemd service.
+# A validator that has never signed gets a unit with --never-signed ADDRESS
+# (testnet.5+): the forger waits for a synced relay, and its first signature
+# writes the signing record; after that the flag has no effect.
+cmd_forger_enable() {
+    local force=0 never=0 a
+    for a in "$@"; do
+        case "$a" in
+            --force) force=1 ;;
+            --never-signed) never=1 ;;
+            *) die "usage: root-control forger-enable [--never-signed] [--force]" ;;
+        esac
+    done
     need_hw
-    need_cmds systemd-run jq
-    local addr first
-    addr=$(state_get VALIDATOR_ADDRESS)
-    [ -n "$addr" ] || die "run configure-forger first"
+    hw_supported || die "the forger service needs Heartwood $MIN_TAG or later: root-control update core"
     [ -f "$CONF_DIR/validators.json" ] || die "no validators.json (configure-forger)"
     [ "$(forger_relays_json)" != '[]' ] || die "no relays in app.json (configure-forger)"
-    first=$(unit_name "$FIRST_UNIT_ROLE")
-    unit_active forger && die "the forger service runs: a first start is only for a validator that never signed"
-    systemctl --user is-active --quiet "$first" 2>/dev/null && die "$first already runs (root-control status)"
-    hw_role_online forger && die "a forger already runs under the heartwood supervisor: stop it first"
-    [ "$(record_state)" = none ] || die "a signing record exists: never use --never-signed again; use forger-enable"
-
-    step "First start of $addr with --never-signed"
-    info "you assert that $addr has never signed a block on $NET, including blocks that never"
-    info "reached the chain. Run each consensus key on exactly one forger."
-    confirm "    Is that true and is no other forger using this consensus key?" || die "stopped"
-    ensure_linger
-    systemctl --user reset-failed "$first" 2>/dev/null || true
-    systemd-run --user --unit="${first%.service}" --description="Heartwood $NET forger first start (--never-signed)" \
-        --property=Type=exec --property=KillSignal=SIGINT --property=TimeoutStopSec=30 \
-        --property=UMask=0077 --property=Restart=no \
-        "$HW" forger run --network="$NET" --passphrase-file="$CONS_PASS" --never-signed "$addr" >/dev/null
-    sleep 3
-    if systemctl --user is-active --quiet "$first"; then
-        ok "$first runs"
-    else
-        journalctl --user -u "$first" -n 30 --no-pager | sed 's/^/    /' || true
-        die "the first-start forger stopped; see the log above"
-    fi
-    info "it signs once the validator holds a seat and its slot comes (production starts"
-    info "2026-12-11 18:00 UTC on testnet). Watch: root-control status / root-control logs"
-    info "when status shows the signing record, switch to the service: root-control forger-enable"
-}
-
-cmd_forger_enable() {
-    local force=0
-    [ "${1:-}" = --force ] && force=1
-    need_hw
-    [ -f "$CONF_DIR/validators.json" ] || die "no validators.json (configure-forger)"
     [ -f "$CONS_PASS" ] || die "consensus passphrase file $CONS_PASS is missing"
-    local rs first
+    local rs addr u f extra=()
     rs=$(record_state)
-    first=$(unit_name "$FIRST_UNIT_ROLE")
+    addr=$(state_get VALIDATOR_ADDRESS)
+    u=$(unit_name forger); f=$UNIT_DIR/$u
     case "$rs" in
-        signed) ok "signing record has a height" ;;
+        signed)
+            [ "$never" = 0 ] || die "a signing record with a signature exists: never use --never-signed again"
+            ok "signing record has a height" ;;
         present)
+            [ "$never" = 0 ] || die "a signing record exists: never use --never-signed again"
             [ "$force" = 1 ] || die "a signing record exists but shows no signature yet; wait, or pass --force if you know it is right" ;;
-        none) die "no signing record: use forger-first-start for a validator that never signed" ;;
+        none)
+            if [ "$never" = 0 ]; then
+                die "no signing record. For a validator that has never signed on $NET: root-control forger-enable --never-signed.
+    One that signed before and lost its record: stop every other signer and follow the docs (forger run --first-start-without-record)."
+            fi
+            [ -n "$addr" ] || die "run configure-forger first"
+            hw_role_online forger && die "a forger already runs under the heartwood supervisor: stop it first"
+            step "First start of $addr with --never-signed"
+            info "you assert that $addr has never signed a block on $NET, including blocks that never"
+            info "reached the chain. Run each consensus key on exactly one forger."
+            confirm "    Is that true and is no other forger using this consensus key?" || die "stopped"
+            extra=(rewrite --never-signed "$addr") ;;
     esac
+    # A validator that has signed gets a unit without --never-signed.
+    if [ "$never" = 0 ] && [ -f "$f" ] && grep -q -- '--never-signed' "$f"; then extra=(rewrite); fi
     step "Forger service"
-    if systemctl --user is-active --quiet "$first" 2>/dev/null; then
-        systemctl --user stop "$first"; ok "stopped $first"
-    fi
     if hw_role_online forger; then "$HW" forger stop --network "$NET"; fi
-    install_unit forger "$CONS_PASS"
-    systemctl --user enable --now "$(unit_name forger)"
+    install_unit forger "$CONS_PASS" "${extra[@]}"
+    if unit_active forger; then systemctl --user restart "$u"; else systemctl --user enable --now "$u"; fi
+    systemctl --user enable --quiet "$u"
     ensure_linger
     sleep 3
     "$HW" forger status --network "$NET" | sed 's/^/    /' || true
+    if [ "$never" = 1 ]; then
+        info "it waits for a synced relay and signs once the validator holds a seat and its slot"
+        info "comes; the first signature writes the signing record. Watch: root-control status / logs"
+    fi
 }
 
 cmd_status() {
@@ -1162,7 +1171,7 @@ cmd_status() {
     step "Heartwood ($NET)"
     info "binary   $("$HW" version 2>/dev/null || echo '?')"
     local r
-    for r in relay forger "$FIRST_UNIT_ROLE"; do
+    for r in relay forger; do
         local u; u=$(unit_name "$r")
         if systemctl --user cat "$u" >/dev/null 2>&1; then
             info "$(printf '%-36s %s' "$u" "$(systemctl --user is-active "$u" 2>/dev/null || true)")"
@@ -1273,23 +1282,22 @@ cmd_doctor_ignore() {
     state_set DOCTOR_IGNORE "$list"
 }
 
-# logs [relay|forger|first]... [LINES]
+# logs [relay|forger]... [LINES]
 #   no number: follow (last 20 lines, then live), like tail -f
 #   a number:  print the last LINES lines and exit
-#   no role:   every role on this host (relay, forger, first-start) in one stream
+#   no role:   every role on this host (relay and forger) in one stream
 unit_known() { systemctl --user cat "$(unit_name "$1")" >/dev/null 2>&1; }
 
 # journal -u UNIT... [journalctl args]: journal lines with a short role
 # label instead of the journal's date, host and unit prefix. Heartwood lines
 # carry their own timestamp; systemd's own lines keep the journal time.
 #   [relay] [2026-12-08 16:10:45.945] INFO: ...
-#   [systemd] [2026-12-08 16:10:25] Started heartwood-testnet-forger-first.service ...
-# Labels are coloured on a terminal: relay blue, forger green, first-start
-# yellow, systemd dim.
+#   [systemd] [2026-12-08 16:10:25] Started heartwood-testnet-forger.service ...
+# Labels are coloured on a terminal: relay blue, forger green, systemd dim.
 journal() {
-    local c_relay='' c_forger='' c_first='' c_sys='' c_end=''
+    local c_relay='' c_forger='' c_sys='' c_end=''
     if [ -t 1 ] && [ -n "$C_0" ]; then
-        c_relay=$C_ACC; c_forger=$C_OK; c_first=$C_WARN; c_sys=$'\e[2m'; c_end=$C_0
+        c_relay=$C_ACC; c_forger=$C_OK; c_sys=$'\e[2m'; c_end=$C_0
     fi
     journalctl --user -o with-unit "$@" | sed -u -E \
         -e 's#^[^ ]+ ([0-9-]+) ([0-9:]+) [^ ]+ [^ ]+ user@[0-9]+\.service/init\.scope\[[0-9]+\]: #[systemd] [\1 \2] #' \
@@ -1297,7 +1305,6 @@ journal() {
         -e 's#^([^ ]+ ){5}user@[0-9]+\.service/##' \
         -e "s#^\\[relay\\]#${c_relay}[relay]${c_end}#" \
         -e "s#^\\[forger\\]#${c_forger}[forger]${c_end}#" \
-        -e "s#^\\[forger-first\\]#${c_first}[forger-first]${c_end}#" \
         -e "s#^\\[systemd\\]#${c_sys}[systemd]${c_end}#"
 }
 
@@ -1306,16 +1313,15 @@ cmd_logs() {
     for a in "$@"; do
         case "$a" in
             relay|forger) roles+=("$a") ;;
-            first) roles+=("$FIRST_UNIT_ROLE") ;;
             *)
-                [[ $a =~ ^[1-9][0-9]*$ ]] || die "usage: root-control logs [relay|forger|first] [LINES]"
+                [[ $a =~ ^[1-9][0-9]*$ ]] || die "usage: root-control logs [relay|forger] [LINES]"
                 lines=$a ;;
         esac
     done
     local auto=0
     if [ "${#roles[@]}" -eq 0 ]; then
         auto=1
-        roles=(relay forger "$FIRST_UNIT_ROLE")
+        roles=(relay forger)
     fi
 
     # Units go to journalctl; roles without a unit fall back to their log file.
@@ -1434,9 +1440,6 @@ cmd_log_level() {
 
     local running=() r
     for r in relay forger; do unit_active "$r" && running+=("$r"); done
-    if systemctl --user is-active --quiet "$(unit_name "$FIRST_UNIT_ROLE")" 2>/dev/null; then
-        info "the first-start forger keeps its old level until forger-enable (it is not restarted here)"
-    fi
     if [ "${#running[@]}" -eq 0 ]; then
         info "takes effect at the next start"
     elif [ "$restart" = 0 ]; then
@@ -1478,17 +1481,6 @@ cmd_stop() {
 
 cmd_restart() { cmd_stop "${1:-all}"; cmd_start "${1:-all}"; }
 
-# stop_first_start: the transient first-start forger is not a unit heartwood
-# update knows; stop it before an upgrade (refused once it has signed).
-stop_first_start() {
-    local first; first=$(unit_name "$FIRST_UNIT_ROLE")
-    if systemctl --user is-active --quiet "$first" 2>/dev/null; then
-        [ "$(record_state)" = none ] || die "the first-start forger has written a signing record: run forger-enable before upgrading"
-        systemctl --user stop "$first"
-        warn "stopped the first-start forger; run root-control forger-first-start again after the upgrade"
-    fi
-}
-
 # upgrade_native TAG BACKUP_DB SYNC_WAIT ROLLBACK: `heartwood update` downloads, checks the ML-DSA-65 signed release and the
 # signed channel, swaps the binary (keeping heartwood.prev) and restarts the
 # running roles in the safe order. It never starts a forger that was stopped.
@@ -1498,7 +1490,6 @@ upgrade_native() {
     [ "$YES" = 1 ] && args+=(--yes)
     if [ "$rollback" = 1 ]; then
         step "Roll Heartwood back to heartwood.prev"
-        stop_first_start
         "$HW" update "${args[@]}" --rollback --restart || rc=$?
         [ "$rc" = 0 ] || die "heartwood update --rollback exited $rc"
         info "check every role: a forger that was stopped stays stopped (root-control status)"
@@ -1520,7 +1511,6 @@ upgrade_native() {
         args+=(--to "$tag")
     fi
     info "read the release announcement first (activation heights, store layout changes)"
-    stop_first_start
     if [ "$backup_db" = 1 ]; then
         # update has no database copy: stop, copy, update without restart, start.
         local forger_ran=0 b
@@ -1619,12 +1609,13 @@ Validator (forger):
   keys                        list key files, modes, node id, scp lines for the wallet
   configure-forger --address ${ADDR_HRP}1… [--relay IP,PORT,NODE_ID]... [--force]
                               validators.json + forger relays (default: this box)
-  forger-first-start          one-time 'forger run --never-signed' (transient unit)
-  forger-enable [--force]     after the first signature: forger systemd service
+  forger-enable [--never-signed] [--force]
+                              the forger's systemd service; --never-signed for a
+                              validator that has never signed on this chain
 
 Manage:
   status [--doctor]           units, height/sync, genesis/chain, forger, doctor
-  logs [relay|forger|first] [LINES]
+  logs [relay|forger] [LINES]
                               follow relay + forger logs (or one role); with LINES,
                               print the last LINES lines and exit
   start|stop|restart [relay|forger|all]
@@ -1687,7 +1678,6 @@ main() {
         consensus-key) cmd_consensus_key ;;
         keys) cmd_keys ;;
         configure-forger) cmd_configure_forger "$@" ;;
-        forger-first-start) cmd_forger_first_start ;;
         forger-enable) cmd_forger_enable "$@" ;;
         status) cmd_status "$@" ;;
         logs) cmd_logs "$@" ;;

@@ -6,10 +6,10 @@ tool, not affiliated with or endorsed by the IceRoot project. It follows the
 official guides,
 [Run a testnet node](https://docs.iceroot.com/network/run-a-testnet-node) and
 [Validators](https://docs.iceroot.com/network/validators). Both were checked on
-2026-12-11 against release `v0.1.0-testnet.3`.
+2026-12-12 against release `v0.1.0-testnet.7`.
 
-- **Networks:** testnet (chain id 17668), Heartwood `v0.1.0-testnet.3` or
-  later: the first release with `heartwood update`. Older releases are refused;
+- **Networks:** testnet (chain id 17668), Heartwood `v0.1.0-testnet.5` or
+  later: the first release whose `service install` takes `--never-signed`. Older releases are refused;
   upgrade one by hand once, as the docs describe. Mainnet is a placeholder that refuses
   to run until its release, genesis and seeds are published (planned
   2027-02-05). Fill in the `mainnet)` profile in `load_network()` then.
@@ -29,7 +29,7 @@ official guides,
   - `SHA256SUMS` must carry a good GPG signature from the pinned IceRoot release
     key `53D39696212AC109D478F9E1F97F54EADC7EA44B`. The check uses a throwaway
     keyring, so your own GPG setup is not touched.
-  - Each archive must match `SHA256SUMS`. For `v0.1.0-testnet.3` it must also
+  - Each archive must match `SHA256SUMS`. For `v0.1.0-testnet.5` to `.7` it must also
     match the hashes pinned from the docs.
   - The binary must report `features: none`.
 - The script refuses archives that contain links, absolute paths or `..`.
@@ -93,8 +93,6 @@ rcontrol update core
   - `--backup-db` stops the node, copies the database and then updates,
     because `heartwood update` has no database copy.
   - `--rollback` puts `heartwood.prev` back.
-  - It stops a running first-start forger first, and refuses if that forger
-    has already signed.
 
 The server needs `git curl tar sha256sum jq gpg` and systemd. On Debian or Ubuntu:
 
@@ -149,29 +147,22 @@ root-control configure-forger --address tice1...
 ```
 
 ```bash
-root-control forger-first-start
+root-control forger-enable --never-signed
 ```
 
 - `configure-forger` writes `validators.json` with `heartwood config forger`.
   Check that the key id it prints equals the registered consensus key. It
   points the forger's `relays` at `127.0.0.1:17668` and this relay's node id.
-  Until the forger runs, `heartwood doctor` warns `keys.stray`. That is expected:
-  the relay itself never reads `validators.json`.
-- `forger-first-start` runs `heartwood forger run --never-signed tice1...` once,
-  as a transient user unit `heartwood-testnet-forger-first.service`. It keeps
-  running after you log out. Use it only for a validator that has never signed
-  on this chain. It signs once the validator is seated and its slot comes; block
-  production starts 2026-12-11 18:00 UTC.
-
-When `root-control status` shows `signing record: signed`, switch to the
-permanent service:
-
-```bash
-root-control forger-enable
-```
-
-This stops the first-start unit and installs `heartwood-testnet-forger.service`
-with `--passphrase-file`, then enables it.
+- `forger-enable --never-signed` installs `heartwood-testnet-forger.service`
+  with `--passphrase-file` and `--never-signed tice1...`, then enables it. Use
+  the flag only for a validator that has never signed on this chain: you assert
+  that, and the script asks you to confirm. The forger waits for a synced relay;
+  its first signature writes the signing record, and after that the flag has no
+  effect.
+- Once a signing record exists, `forger-enable` without the flag rewrites the
+  unit without `--never-signed`. A validator that signed before and lost its
+  record is refused: follow the docs' recovery steps
+  (`forger run --first-start-without-record`).
 
 ## Split hosts
 
@@ -206,10 +197,10 @@ root-control allow-forger FORGER_IP
 Back on the forger host:
 
 ```bash
-root-control forger-first-start
+root-control forger-enable --never-signed
 ```
 
-Later, `root-control forger-enable`, as above. The docs advise a private link,
+The relay needs no `validators.json` for a forger on another host. The docs advise a private link,
 such as WireGuard, between the forger and its relays. They also advise keeping
 consensus keys off relay-only hosts.
 
@@ -218,7 +209,7 @@ consensus keys off relay-only hosts.
 | Command | What it does |
 | --- | --- |
 | `status [--doctor]` | Unit states, height, target, stage, synced, finalized height, genesis and chain id check, relay and forger status, signing record, and a doctor brief. The brief lists failures and warnings that aren't hidden, and leaves out UNKNOWN results: most are checks the doctor can't run as the node's user. `--doctor` prints the full doctor output |
-| `logs [relay\|forger\|first] [LINES]` | Follows the logs live, like `tail -f`: with no role, the relay, forger and first-start logs in one stream; with a role, only that one. Every line starts with its role, `[relay]`, `[forger]`, `[forger-first]` or `[systemd]` (coloured on a terminal), in place of the journal's date and host. Heartwood's own timestamp follows the label. Add a number to print the last LINES lines and exit instead. Reads the journal, or `~/.local/state/heartwood/<net>/*-current.log` without systemd |
+| `logs [relay\|forger] [LINES]` | Follows the logs live, like `tail -f`: with no role, the relay and forger logs in one stream; with a role, only that one. Every line starts with its role, `[relay]`, `[forger]` or `[systemd]` (coloured on a terminal), in place of the journal's date and host. Heartwood's own timestamp follows the label. Add a number to print the last LINES lines and exit instead. Reads the journal, or `~/.local/state/heartwood/<net>/*-current.log` without systemd |
 | `start\|stop\|restart [relay\|forger\|all]` | Start order is relay, then forger. Stop order is forger, then relay |
 | `update core [--tag TAG] [--backup-db] [--sync-wait S] [--rollback]` (or `upgrade`) | Does nothing if that release is already installed. Otherwise runs `heartwood update --restart`, or with `--backup-db` stops the node, copies the database, updates and starts the relay, then the forger after sync (see Update) |
 | `backup [DIR]` | A 0600 tarball of the key files, `node-key.json`, `validators.json`, `app.json`, `peers.json`, `.env` and `crypto/`, written to `~/heartwood-backups` |
@@ -249,7 +240,7 @@ heights and store layout changes.
 | `~/.config/root-control/testnet.env` | The script's own state: role, validator address, hidden doctor checks |
 | `~/.config/root-control/completion.bash` | Tab completion for `rcontrol` |
 | `~/heartwood-download/<tag>/` | Verified downloads |
-| `~/.local/bin/heartwood.prev`, `~/.local/share/heartwood/update/<tag>/` | Previous binary and downloads of `heartwood update` (`v0.1.0-testnet.3` on) |
+| `~/.local/bin/heartwood.prev`, `~/.local/share/heartwood/update/<tag>/` | Previous binary and downloads of `heartwood update` |
 
 Environment overrides: `ROOT_CONTROL_NETWORK`, `ROOT_CONTROL_NODE_PASS`,
 `ROOT_CONTROL_CONSENSUS_PASS`, `ROOT_CONTROL_FIREWALL=skip` (never touch ufw) and `NO_COLOR`.
@@ -264,10 +255,11 @@ Version 0.1, testnet only.
   relay path (`install-relay` with systemd, linger and ufw, then `status`,
   `logs`, `log-level`, `restart`, `node-id`, `backup`, `doctor-ignore`, the
   alias, `update`, `update self`, and `update core` when the newest release
-  is already installed).
-- **Not tested yet:** the forger steps, which need a registered validator after
-  the 2026-12-11 launch; `update core` installing a new release, and
-  `--rollback`, until a release after `v0.1.0-testnet.3` exists; split hosts
+  is already installed). `status` and `logs` were also run against a live
+  relay and signing forger on `v0.1.0-testnet.7`. `forger-enable` (with and
+  without `--never-signed`) was run in a throwaway home with systemd stubbed.
+- **Not tested yet:** `forger-enable` starting a real first-time forger;
+  `update core` installing a new release, and `--rollback`; split hosts
   on a real network; and a reboot.
 
 ## License
