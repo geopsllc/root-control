@@ -1509,25 +1509,6 @@ remove_old_milestones() {
     fi
 }
 
-# restore_milestones: after the 0.2 update, put back the verified
-# milestones.json of the 0.2 join bundle, which restores automatic network
-# discovery. It is read when the relay starts.
-restore_milestones() {
-    tag_ge "$(installed_tag)" "$JOIN_TAG" || return 0
-    remove_old_milestones
-    [ -f "$CONF_DIR/crypto/milestones.json" ] && return 0
-    step "Network milestones"
-    info "crypto/milestones.json is missing. The verified one from the $JOIN_TAG join bundle"
-    info "restores automatic network discovery; it takes effect when the relay restarts."
-    if [ "$YES" != 1 ] && ! [ -t 0 ]; then
-        info "not installed (no terminal): run root-control update core in a terminal, or with --yes"; return 0
-    fi
-    confirm "    Install it?" || { info "left out: install it later with root-control update core"; return 0; }
-    need_cmds curl tar sha256sum jq gpg
-    install_join_bundle
-    info "restart the relay when it suits you (root-control restart; the forger restarts with it)"
-}
-
 # upgrade_native TAG BACKUP_DB SYNC_WAIT ROLLBACK: `heartwood update` downloads, checks the ML-DSA-65 signed release and the
 # signed channel, swaps the binary (keeping heartwood.prev) and restarts the
 # running roles in the safe order. It never starts a forger that was stopped.
@@ -1557,13 +1538,13 @@ upgrade_native() {
         j=$("$HW" update --check --network "$NET" --json) || die "heartwood update --check failed"
         inst=$(jq -r '.installed // empty' <<<"$j"); newest=$(jq -r '.newest // empty' <<<"$j")
         avail=$(jq -r '.update_available' <<<"$j")
-        if [ "$avail" != true ]; then ok "Heartwood is already $inst: nothing to update"; restore_milestones; return; fi
+        if [ "$avail" != true ]; then ok "Heartwood is already $inst: nothing to update"; old_milestones_on_02; return; fi
         step "Update Heartwood $inst -> $newest"
     else
         [[ $tag =~ ^v[0-9A-Za-z.+-]+$ ]] || die "bad release tag '$tag'"
         tag_ge "$tag" "$MIN_TAG" || die "$tag is older than $MIN_TAG, the oldest release root-control supports"
         inst=$(installed_tag)
-        if [ "$inst" = "$tag" ]; then ok "Heartwood is already $tag: nothing to update"; restore_milestones; return; fi
+        if [ "$inst" = "$tag" ]; then ok "Heartwood is already $tag: nothing to update"; old_milestones_on_02; return; fi
         step "Update Heartwood ${inst:-?} -> $tag"
         args+=(--to "$tag")
     fi
@@ -1602,7 +1583,13 @@ upgrade_native() {
         check_chain || true
     fi
     ok "Heartwood $(installed_tag) installed (previous binary kept as $HW.prev)"
-    restore_milestones
+}
+
+# old_milestones_on_02: a node already on 0.2 with the 0.1 milestones.json
+# would not start again; remove that file (by hash).
+old_milestones_on_02() {
+    tag_ge "$(installed_tag)" "$JOIN_TAG" || return 0
+    remove_old_milestones
 }
 
 cmd_upgrade() {

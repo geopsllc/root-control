@@ -98,11 +98,8 @@ rcontrol update core
     `crypto/milestones.json`, which keeps 0.2.0 from starting. It checks the
     file's hash first, as the release notes do, and leaves any other file
     alone. If `genesis-manifest.json` exists it stops: the notes say to ask in
-    Discord. `heartwood update` replaces only the binary, so afterwards (and
-    on any later `update core`) it offers to install the verified
-    `milestones.json` from the 0.2 join bundle. That restores automatic
-    network discovery when the relay next restarts. Without a terminal it only
-    says so, unless you pass `--yes`.
+    Discord. It does not install a new `milestones.json`: the node runs
+    without it, as root-control always passes `--network`.
 
 The server needs `git curl tar sha256sum jq gpg` and systemd. On Debian or Ubuntu:
 
@@ -266,7 +263,7 @@ Version 0.1, testnet only.
   `logs`, `log-level`, `restart`, `node-id`, `backup`, `doctor-ignore`, the
   alias, `update`, `update self`, and `update core` when the newest release
   is already installed). `status` and `logs` were also run against a live
-  relay and signing forger on `v0.1.0-testnet.7`; the 0.2 milestones steps
+  relay and signing forger on `v0.1.0-testnet.7`; the 0.2 milestones removal
   in a throwaway home. `forger-enable` (with and
   without `--never-signed`) was run in a throwaway home with systemd stubbed.
 - **Not tested yet:** `forger-enable` starting a real first-time forger;
