@@ -6,13 +6,12 @@ tool, not affiliated with or endorsed by the IceRoot project. It follows the
 official guides,
 [Run a testnet node](https://docs.iceroot.com/network/run-a-testnet-node) and
 [Validators](https://docs.iceroot.com/network/validators). Both were checked on
-2026-12-12 against release `v0.1.0-testnet.7`.
+2026-12-13 against release `v0.2.0-testnet.1`.
 
-- **Networks:** testnet (chain id 17668), Heartwood `v0.1.0-testnet.5` or
-  later: the first release whose `service install` takes `--never-signed`. Older releases are refused;
-  upgrade one by hand once, as the docs describe. Mainnet is a placeholder that refuses
-  to run until its release, genesis and seeds are published (planned
-  2027-02-05). Fill in the `mainnet)` profile in `load_network()` then.
+- **Networks:** testnet (chain id 17668), Heartwood `v0.2.0-testnet.1` or
+  later. From height 36,000 (protocol 3) upgraded nodes refuse peers below
+  0.2.0, so older releases are refused; a node on 0.1 moves up with
+  `update core`.
 - **Layouts:** relay and forger on one box (the default), or on separate hosts.
 
 ## Safety rules the script keeps
@@ -29,7 +28,7 @@ official guides,
   - `SHA256SUMS` must carry a good GPG signature from the pinned IceRoot release
     key `53D39696212AC109D478F9E1F97F54EADC7EA44B`. The check uses a throwaway
     keyring, so your own GPG setup is not touched.
-  - Each archive must match `SHA256SUMS`. For `v0.1.0-testnet.5` to `.7` it must also
+  - Each archive must match `SHA256SUMS`. For `v0.2.0-testnet.1` it must also
     match the hashes pinned from the docs.
   - The binary must report `features: none`.
 - The script refuses archives that contain links, absolute paths or `..`.
@@ -92,7 +91,18 @@ rcontrol update core
   forger that was stopped.
   - `--backup-db` stops the node, copies the database and then updates,
     because `heartwood update` has no database copy.
-  - `--rollback` puts `heartwood.prev` back.
+  - `--rollback` puts `heartwood.prev` back. A rollback to 0.1 is refused once
+    the relay is at height 36,000 or above.
+  - `--sync-wait` defaults to 30 minutes, as the 0.2 release notes advise.
+  - **0.1 to 0.2:** before the update it removes the 0.1 bundle's
+    `crypto/milestones.json`, which keeps 0.2.0 from starting. It checks the
+    file's hash first, as the release notes do, and leaves any other file
+    alone. If `genesis-manifest.json` exists it stops: the notes say to ask in
+    Discord. `heartwood update` replaces only the binary, so afterwards (and
+    on any later `update core`) it offers to install the verified
+    `milestones.json` from the 0.2 join bundle. That restores automatic
+    network discovery when the relay next restarts. Without a terminal it only
+    says so, unless you pass `--yes`.
 
 The server needs `git curl tar sha256sum jq gpg` and systemd. On Debian or Ubuntu:
 
@@ -256,7 +266,8 @@ Version 0.1, testnet only.
   `logs`, `log-level`, `restart`, `node-id`, `backup`, `doctor-ignore`, the
   alias, `update`, `update self`, and `update core` when the newest release
   is already installed). `status` and `logs` were also run against a live
-  relay and signing forger on `v0.1.0-testnet.7`. `forger-enable` (with and
+  relay and signing forger on `v0.1.0-testnet.7`; the 0.2 milestones steps
+  in a throwaway home. `forger-enable` (with and
   without `--never-signed`) was run in a throwaway home with systemd stubbed.
 - **Not tested yet:** `forger-enable` starting a real first-time forger;
   `update core` installing a new release, and `--rollback`; split hosts

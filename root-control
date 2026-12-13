@@ -4,7 +4,7 @@
 #
 # Runs as the node's own (non-root) user on Linux x86-64. Follows
 # docs.iceroot.com/network/run-a-testnet-node and /network/validators
-# (checked 2026-12-12 against release v0.1.0-testnet.7).
+# (checked 2026-12-13 against release v0.2.0-testnet.1).
 #
 # Rules this script keeps:
 #   - refuses to run as root;
@@ -74,18 +74,20 @@ load_network() {
             ADDR_HRP=tice
             GENESIS=355df584875be7a1f2d5c581afc3e6cb161e70fc9ea114922336139c16a9f454
             SIGNING_FPR=53D39696212AC109D478F9E1F97F54EADC7EA44B
-            # The oldest supported release: the first whose service install
-            # takes --never-signed (and that has `heartwood update`).
-            MIN_TAG=v0.1.0-testnet.5
-            # The release that carries the join bundle (genesis + exceptions).
-            JOIN_TAG=v0.1.0-testnet.3
+            # The oldest supported release. From height 36,000 (protocol 3)
+            # upgraded nodes refuse peers below 0.2.0.
+            MIN_TAG=v0.2.0-testnet.1
+            # The release that carries the join bundle (genesis + exceptions
+            # + network + milestones).
+            JOIN_TAG=v0.2.0-testnet.1
+            # The 0.1 bundle's crypto/milestones.json: it keeps 0.2.0 from
+            # starting and is removed before the update (release notes).
+            OLD_MILESTONES_SHA256=15436a05dbe92252d562d0e45616796b391db3b402db3626a63fd981bd586708
             # Hashes pinned from the docs and release notes, checked on top
             # of the signed SHA256SUMS. Format: TAG FILE SHA256.
             PINNED_SHA256="
-v0.1.0-testnet.5 heartwood-v0.1.0-testnet.5-x86_64-unknown-linux-gnu.tar.gz 732cc934e6d6ea0aedab4b67feff2cf053f7c68af6d9cec173778d9d2feeed9e
-v0.1.0-testnet.6 heartwood-v0.1.0-testnet.6-x86_64-unknown-linux-gnu.tar.gz da29d8f809dad607c6c1398e622c0dd3fb7c41cc8946cb302e1f765c754ae46d
-v0.1.0-testnet.7 heartwood-v0.1.0-testnet.7-x86_64-unknown-linux-gnu.tar.gz d7a76148d20c04b726f28d53ea7cb28f722c15aa43338894752e0bf3a92117ea
-v0.1.0-testnet.3 join-bundle.tar.gz a164f30c60df86c4a9bd5d5814807d8985079257c87b3b030502e7b45a877a44
+v0.2.0-testnet.1 heartwood-v0.2.0-testnet.1-x86_64-unknown-linux-gnu.tar.gz 3d6a6b8f49c08ec26961809931cfe1437f383df0d2cbb0fa878e1475b07e8203
+v0.2.0-testnet.1 join-bundle.tar.gz 2c64b1b6bff723d991a132a297f7ccbff4fdf9cd1047b80edbc80033f0916f9e
 "
             SEEDS_JSON='{
     "list": [
@@ -107,6 +109,7 @@ v0.1.0-testnet.3 join-bundle.tar.gz a164f30c60df86c4a9bd5d5814807d8985079257c87b
             SIGNING_FPR=
             MIN_TAG=
             JOIN_TAG=
+            OLD_MILESTONES_SHA256=
             PINNED_SHA256=
             SEEDS_JSON=
             die "mainnet is not launched yet (planned 2027-02-05): release, genesis and seeds are not published. Fill in the mainnet profile in load_network() once they are."
@@ -374,7 +377,7 @@ get_binary() {
     grep -qx 'features: none' <<<"$verbose" \
         || die "the heartwood in $asset does not report 'features: none': not a release build for this network"
     hw_supported "$ex/$member" \
-        || die "$tag lacks 'heartwood update' or 'service install --never-signed': releases older than $MIN_TAG are not supported"
+        || die "$tag is older than $MIN_TAG, the oldest release root-control supports"
     ok "binary $(head -n 1 <<<"$verbose"), features: none"
     NEW_BIN=$ex/$member
 }
@@ -419,6 +422,7 @@ install_join_bundle() {
     [ -f "$ex/exceptions.json" ] || die "join bundle has no exceptions.json"
     [ "$(jq -c . "$ex/exceptions.json")" = '{}' ] || die "exceptions.json in the join bundle is not {}"
     mkdir -p "$crypto"; chmod 700 "$crypto"
+    remove_old_milestones
     while IFS= read -r f; do
         if [ -f "$crypto/$f" ] && ! cmp -s "$ex/$f" "$crypto/$f"; then
             die "$crypto/$f differs from the verified join bundle. If you meant to replace it, move it away first."
@@ -726,10 +730,15 @@ hw_has_update() { [ -x "$HW" ] && "$HW" update --help >/dev/null 2>&1; }
 # hw_supported [BIN]: the binary is $MIN_TAG or later: it has `heartwood
 # update` and its service install takes --never-signed.
 hw_supported() {
-    local b=${1:-$HW}
+    local b=${1:-$HW} stamp
     [ -x "$b" ] && "$b" update --help >/dev/null 2>&1 \
-        && grep -q -- '--never-signed' <<<"$("$b" service install --help 2>/dev/null)"
+        && grep -q -- '--never-signed' <<<"$("$b" service install --help 2>/dev/null)" || return 1
+    stamp=$("$b" version --verbose 2>/dev/null | sed -n 's/^release: //p' | head -n 1)
+    tag_ge "$stamp" "$MIN_TAG"
 }
+
+# tag_ge A B: release tag A is B or later (version sort).
+tag_ge() { [ -n "$1" ] && [ "$(printf '%s\n' "$1" "$2" | sort -V | head -n 1)" = "$2" ]; }
 
 update_self() {
     local d old new behind
@@ -1484,6 +1493,41 @@ cmd_stop() {
 
 cmd_restart() { cmd_stop "${1:-all}"; cmd_start "${1:-all}"; }
 
+# remove_old_milestones: 0.2.0 does not start with the 0.1 bundle's
+# crypto/milestones.json. Remove that exact file (checked by hash), as the
+# v0.2.0-testnet.1 release notes say; refuse anything unexpected.
+remove_old_milestones() {
+    local crypto=$CONF_DIR/crypto m h
+    m=$crypto/milestones.json
+    [ -f "$CONF_DIR/genesis-manifest.json" ] \
+        && die "$CONF_DIR has genesis-manifest.json: the release notes say to stop and ask in the IceRoot Discord before changing files"
+    [ -f "$m" ] || return 0
+    h=$(sha256sum "$m" | cut -d' ' -f1)
+    if [ "$h" = "$OLD_MILESTONES_SHA256" ]; then
+        rm -f -- "${m:?}"
+        ok "removed the 0.1 crypto/milestones.json (it keeps 0.2.0 from starting)"
+    fi
+}
+
+# restore_milestones: after the 0.2 update, put back the verified
+# milestones.json of the 0.2 join bundle, which restores automatic network
+# discovery. It is read when the relay starts.
+restore_milestones() {
+    tag_ge "$(installed_tag)" "$JOIN_TAG" || return 0
+    remove_old_milestones
+    [ -f "$CONF_DIR/crypto/milestones.json" ] && return 0
+    step "Network milestones"
+    info "crypto/milestones.json is missing. The verified one from the $JOIN_TAG join bundle"
+    info "restores automatic network discovery; it takes effect when the relay restarts."
+    if [ "$YES" != 1 ] && ! [ -t 0 ]; then
+        info "not installed (no terminal): run root-control update core in a terminal, or with --yes"; return 0
+    fi
+    confirm "    Install it?" || { info "left out: install it later with root-control update core"; return 0; }
+    need_cmds curl tar sha256sum jq gpg
+    install_join_bundle
+    info "restart the relay when it suits you (root-control restart; the forger restarts with it)"
+}
+
 # upgrade_native TAG BACKUP_DB SYNC_WAIT ROLLBACK: `heartwood update` downloads, checks the ML-DSA-65 signed release and the
 # signed channel, swaps the binary (keeping heartwood.prev) and restarts the
 # running roles in the safe order. It never starts a forger that was stopped.
@@ -1493,6 +1537,17 @@ upgrade_native() {
     [ "$YES" = 1 ] && args+=(--yes)
     if [ "$rollback" = 1 ]; then
         step "Roll Heartwood back to heartwood.prev"
+        # 0.2.0 switches to protocol 3 at height 36,000: no way back to 0.1 after it.
+        local prev h
+        prev=$("$HW.prev" version --verbose 2>/dev/null | sed -n 's/^release: //p' | head -n 1)
+        if [ -n "$prev" ] && ! tag_ge "$prev" v0.2.0-testnet.1 && tag_ge "$(installed_tag)" v0.2.0-testnet.1; then
+            h=$(api_status 2>/dev/null | jq -r '.current_block_identifier.index // 0' 2>/dev/null || echo 0)
+            if [ "$NET" = testnet ] && [ "${h:-0}" -ge 36000 ]; then
+                die "heartwood.prev is $prev: never roll back to 0.1 at or after height 36,000 (this relay is at $h)"
+            fi
+            warn "heartwood.prev is $prev (0.1): rolling back is only possible before height 36,000"
+            confirm "    Roll back to $prev anyway?" || die "stopped"
+        fi
         "$HW" update "${args[@]}" --rollback --restart || rc=$?
         [ "$rc" = 0 ] || die "heartwood update --rollback exited $rc"
         info "check every role: a forger that was stopped stays stopped (root-control status)"
@@ -1502,18 +1557,18 @@ upgrade_native() {
         j=$("$HW" update --check --network "$NET" --json) || die "heartwood update --check failed"
         inst=$(jq -r '.installed // empty' <<<"$j"); newest=$(jq -r '.newest // empty' <<<"$j")
         avail=$(jq -r '.update_available' <<<"$j")
-        if [ "$avail" != true ]; then ok "Heartwood is already $inst: nothing to update"; return; fi
+        if [ "$avail" != true ]; then ok "Heartwood is already $inst: nothing to update"; restore_milestones; return; fi
         step "Update Heartwood $inst -> $newest"
     else
         [[ $tag =~ ^v[0-9A-Za-z.+-]+$ ]] || die "bad release tag '$tag'"
-        [ "$(printf '%s\n' "$tag" "$MIN_TAG" | sort -V | head -n 1)" = "$MIN_TAG" ] \
-            || die "$tag is older than $MIN_TAG, the oldest release root-control supports"
+        tag_ge "$tag" "$MIN_TAG" || die "$tag is older than $MIN_TAG, the oldest release root-control supports"
         inst=$(installed_tag)
-        if [ "$inst" = "$tag" ]; then ok "Heartwood is already $tag: nothing to update"; return; fi
+        if [ "$inst" = "$tag" ]; then ok "Heartwood is already $tag: nothing to update"; restore_milestones; return; fi
         step "Update Heartwood ${inst:-?} -> $tag"
         args+=(--to "$tag")
     fi
     info "read the release announcement first (activation heights, store layout changes)"
+    remove_old_milestones
     if [ "$backup_db" = 1 ]; then
         # update has no database copy: stop, copy, update without restart, start.
         local forger_ran=0 b
@@ -1547,10 +1602,11 @@ upgrade_native() {
         check_chain || true
     fi
     ok "Heartwood $(installed_tag) installed (previous binary kept as $HW.prev)"
+    restore_milestones
 }
 
 cmd_upgrade() {
-    local tag=latest backup_db=0 sync_wait=900 rollback=0
+    local tag=latest backup_db=0 sync_wait=1800 rollback=0
     while [ $# -gt 0 ]; do
         case "$1" in
             --tag|--to) tag=${2:?}; shift 2 ;;
