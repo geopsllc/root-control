@@ -1568,13 +1568,12 @@ upgrade_native() {
     release_milestones "$target"
     if [ -n "$NEW_MILESTONES" ] && ! cmp -s "$NEW_MILESTONES" "$CONF_DIR/crypto/milestones.json"; then
         swap=1
-        info "$target has a different (or new) milestones.json: it is installed with the binary"
+        info "$target ships a new milestones.json: it is put in place with the binary"
     fi
     if [ "$backup_db" = 1 ] || [ "$swap" = 1 ]; then
         # Stop, [copy the database], update without restart, [milestones], start.
         local forger_ran=0 b what="replace the binary"
         if unit_exists forger && systemctl --user is-active --quiet "$(unit_name forger)"; then forger_ran=1; fi
-        [ "$swap" = 1 ] && what="$what and milestones.json"
         [ "$backup_db" = 1 ] && what="copy the database, $what"
         confirm "    Stop the node(s), $what and start again?" || die "stopped"
         role_stop forger
