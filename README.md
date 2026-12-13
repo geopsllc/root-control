@@ -94,12 +94,14 @@ rcontrol update core
   - `--rollback` puts `heartwood.prev` back. A rollback to 0.1 is refused once
     the relay is at height 36,000 or above.
   - `--sync-wait` defaults to 30 minutes, as the 0.2 release notes advise.
-  - **0.1 to 0.2:** before the update it removes the 0.1 bundle's
-    `crypto/milestones.json`, which keeps 0.2.0 from starting. It checks the
-    file's hash first, as the release notes do, and leaves any other file
-    alone. If `genesis-manifest.json` exists it stops: the notes say to ask in
-    Discord. It does not install a new `milestones.json`: the node runs
-    without it, as root-control always passes `--network`.
+  - **`milestones.json`:** `heartwood update` replaces only the binary. So
+    `update core` also checks the target release's signed join bundle. If its
+    `milestones.json` differs from the one in `crypto/`, or `crypto/` has
+    none, it stops the node, updates the binary without a restart, installs
+    the new `milestones.json` (the old one is kept as
+    `milestones.json.bak-<time>`) and starts the relay, then the forger after
+    sync. Otherwise it runs `heartwood update --restart`. A release without a
+    join bundle leaves the file as it is.
 
 The server needs `git curl tar sha256sum jq gpg` and systemd. On Debian or Ubuntu:
 
@@ -263,8 +265,8 @@ Version 0.1, testnet only.
   `logs`, `log-level`, `restart`, `node-id`, `backup`, `doctor-ignore`, the
   alias, `update`, `update self`, and `update core` when the newest release
   is already installed). `status` and `logs` were also run against a live
-  relay and signing forger on `v0.1.0-testnet.7`; the 0.2 milestones removal
-  in a throwaway home. `forger-enable` (with and
+  relay and signing forger on `v0.1.0-testnet.7`; a real 0.1.7 to 0.2.0
+  `update core` with the `milestones.json` swap in a throwaway home. `forger-enable` (with and
   without `--never-signed`) was run in a throwaway home with systemd stubbed.
 - **Not tested yet:** `forger-enable` starting a real first-time forger;
   `update core` installing a new release, and `--rollback`; split hosts

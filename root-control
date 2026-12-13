@@ -80,9 +80,6 @@ load_network() {
             # The release that carries the join bundle (genesis + exceptions
             # + network + milestones).
             JOIN_TAG=v0.2.0-testnet.1
-            # The 0.1 bundle's crypto/milestones.json: it keeps 0.2.0 from
-            # starting and is removed before the update (release notes).
-            OLD_MILESTONES_SHA256=15436a05dbe92252d562d0e45616796b391db3b402db3626a63fd981bd586708
             # Hashes pinned from the docs and release notes, checked on top
             # of the signed SHA256SUMS. Format: TAG FILE SHA256.
             PINNED_SHA256="
@@ -109,7 +106,6 @@ v0.2.0-testnet.1 join-bundle.tar.gz 2c64b1b6bff723d991a132a297f7ccbff4fdf9cd1047
             SIGNING_FPR=
             MIN_TAG=
             JOIN_TAG=
-            OLD_MILESTONES_SHA256=
             PINNED_SHA256=
             SEEDS_JSON=
             die "mainnet is not launched yet (planned 2027-02-05): release, genesis and seeds are not published. Fill in the mainnet profile in load_network() once they are."
@@ -422,7 +418,6 @@ install_join_bundle() {
     [ -f "$ex/exceptions.json" ] || die "join bundle has no exceptions.json"
     [ "$(jq -c . "$ex/exceptions.json")" = '{}' ] || die "exceptions.json in the join bundle is not {}"
     mkdir -p "$crypto"; chmod 700 "$crypto"
-    remove_old_milestones
     while IFS= read -r f; do
         if [ -f "$crypto/$f" ] && ! cmp -s "$ex/$f" "$crypto/$f"; then
             die "$crypto/$f differs from the verified join bundle. If you meant to replace it, move it away first."
@@ -1493,27 +1488,43 @@ cmd_stop() {
 
 cmd_restart() { cmd_stop "${1:-all}"; cmd_start "${1:-all}"; }
 
-# remove_old_milestones: 0.2.0 does not start with the 0.1 bundle's
-# crypto/milestones.json. Remove that exact file (checked by hash), as the
-# v0.2.0-testnet.1 release notes say; refuse anything unexpected.
-remove_old_milestones() {
-    local crypto=$CONF_DIR/crypto m h
-    m=$crypto/milestones.json
-    [ -f "$CONF_DIR/genesis-manifest.json" ] \
-        && die "$CONF_DIR has genesis-manifest.json: the release notes say to stop and ask in the IceRoot Discord before changing files"
-    [ -f "$m" ] || return 0
-    h=$(sha256sum "$m" | cut -d' ' -f1)
-    if [ "$h" = "$OLD_MILESTONES_SHA256" ]; then
-        rm -f -- "${m:?}"
-        ok "removed the 0.1 crypto/milestones.json (it keeps 0.2.0 from starting)"
+# release_milestones TAG: verify TAG's join bundle (GPG-signed SHA256SUMS,
+# pinned hash where known) and set NEW_MILESTONES to its milestones.json.
+# NEW_MILESTONES stays empty if the release has no join bundle or the bundle
+# has no milestones.json.
+release_milestones() {
+    local tag=$1 dir ex
+    NEW_MILESTONES=
+    fetch_sums "$tag"; dir=$REL_DIR
+    sum_for "$dir" join-bundle.tar.gz >/dev/null || { info "$tag has no join bundle: milestones.json left as it is"; return 0; }
+    fetch_asset "$tag" "$dir" join-bundle.tar.gz
+    tar_check "$dir/join-bundle.tar.gz"
+    grep -qx milestones.json <<<"$(tar -tzf "$dir/join-bundle.tar.gz" | sed 's|^\./||')" || return 0
+    ex=$(mktemp -d "$dir/.extract.XXXXXX"); chmod 700 "$ex"; TMP_DIRS+=("$ex")
+    tar -xzf "$dir/join-bundle.tar.gz" --no-same-owner -C "$ex" milestones.json 2>/dev/null \
+        || tar -xzf "$dir/join-bundle.tar.gz" --no-same-owner -C "$ex" ./milestones.json
+    if ! [ -f "$ex/milestones.json" ] || ! jq -e . "$ex/milestones.json" >/dev/null; then
+        die "milestones.json in the $tag join bundle is missing or not valid JSON"
     fi
+    NEW_MILESTONES=$ex/milestones.json
+}
+
+# put_milestones: install NEW_MILESTONES as crypto/milestones.json (0600),
+# keeping the old one as milestones.json.bak-<time>. The relay reads it at start.
+put_milestones() {
+    local m=$CONF_DIR/crypto/milestones.json
+    mkdir -p "$CONF_DIR/crypto"; chmod 700 "$CONF_DIR/crypto"
+    [ -f "$m" ] && cp -p "$m" "$m.bak-$(date -u +%Y%m%dT%H%M%SZ)"
+    install -m 600 "$NEW_MILESTONES" "$m.new"
+    mv -f "$m.new" "$m"
+    ok "crypto/milestones.json from the release's join bundle ($(sha256sum "$m" | cut -c1-12)…)"
 }
 
 # upgrade_native TAG BACKUP_DB SYNC_WAIT ROLLBACK: `heartwood update` downloads, checks the ML-DSA-65 signed release and the
 # signed channel, swaps the binary (keeping heartwood.prev) and restarts the
 # running roles in the safe order. It never starts a forger that was stopped.
 upgrade_native() {
-    local tag=$1 backup_db=$2 sync_wait=$3 rollback=$4 j avail inst newest rc=0
+    local tag=$1 backup_db=$2 sync_wait=$3 rollback=$4 j avail inst newest rc=0 target swap=0
     local args=(--network "$NET")
     [ "$YES" = 1 ] && args+=(--yes)
     if [ "$rollback" = 1 ]; then
@@ -1538,33 +1549,49 @@ upgrade_native() {
         j=$("$HW" update --check --network "$NET" --json) || die "heartwood update --check failed"
         inst=$(jq -r '.installed // empty' <<<"$j"); newest=$(jq -r '.newest // empty' <<<"$j")
         avail=$(jq -r '.update_available' <<<"$j")
-        if [ "$avail" != true ]; then ok "Heartwood is already $inst: nothing to update"; old_milestones_on_02; return; fi
+        if [ "$avail" != true ]; then ok "Heartwood is already $inst: nothing to update"; return; fi
         step "Update Heartwood $inst -> $newest"
+        target=$newest
     else
         [[ $tag =~ ^v[0-9A-Za-z.+-]+$ ]] || die "bad release tag '$tag'"
         tag_ge "$tag" "$MIN_TAG" || die "$tag is older than $MIN_TAG, the oldest release root-control supports"
         inst=$(installed_tag)
-        if [ "$inst" = "$tag" ]; then ok "Heartwood is already $tag: nothing to update"; old_milestones_on_02; return; fi
+        if [ "$inst" = "$tag" ]; then ok "Heartwood is already $tag: nothing to update"; return; fi
         step "Update Heartwood ${inst:-?} -> $tag"
         args+=(--to "$tag")
+        target=$tag
     fi
     info "read the release announcement first (activation heights, store layout changes)"
-    remove_old_milestones
-    if [ "$backup_db" = 1 ]; then
-        # update has no database copy: stop, copy, update without restart, start.
-        local forger_ran=0 b
+    # The binary and the release's milestones.json go together: heartwood
+    # update replaces only the binary, so a changed milestones.json is put in
+    # place here, between the binary swap and the restart.
+    release_milestones "$target"
+    if [ -n "$NEW_MILESTONES" ] && ! cmp -s "$NEW_MILESTONES" "$CONF_DIR/crypto/milestones.json"; then
+        swap=1
+        info "$target has a different (or new) milestones.json: it is installed with the binary"
+    fi
+    if [ "$backup_db" = 1 ] || [ "$swap" = 1 ]; then
+        # Stop, [copy the database], update without restart, [milestones], start.
+        local forger_ran=0 b what="replace the binary"
         if unit_exists forger && systemctl --user is-active --quiet "$(unit_name forger)"; then forger_ran=1; fi
-        confirm "    Stop the node(s), copy the database, replace the binary and start again?" || die "stopped"
+        [ "$swap" = 1 ] && what="$what and milestones.json"
+        [ "$backup_db" = 1 ] && what="copy the database, $what"
+        confirm "    Stop the node(s), $what and start again?" || die "stopped"
         role_stop forger
         role_stop relay
-        if [ -d "$DATA_DIR/database" ]; then
+        if [ "$backup_db" = 1 ] && [ -d "$DATA_DIR/database" ]; then
             b=$HOME/heartwood-database-backup-$NET-$(date -u +%Y%m%dT%H%M%SZ)
             info "copying the database to $b (can take a while)"
             cp -a "$DATA_DIR/database" "$b"
             ok "database copy in $b"
         fi
-        "$HW" update "${args[@]}" --yes --no-restart || rc=$?
-        [ "$rc" = 0 ] || warn "heartwood update exited $rc: starting the relay on the binary in place"
+        [ "$YES" = 1 ] || args+=(--yes)   # we asked above
+        "$HW" update "${args[@]}" --no-restart || rc=$?
+        if [ "$rc" = 0 ]; then
+            [ "$swap" = 0 ] || put_milestones
+        else
+            warn "heartwood update exited $rc: milestones.json left as it is; starting the relay on the binary in place"
+        fi
         if unit_exists relay; then
             role_start relay
             wait_api 300 || warn "relay API did not come up: root-control logs relay"
@@ -1585,13 +1612,6 @@ upgrade_native() {
     ok "Heartwood $(installed_tag) installed (previous binary kept as $HW.prev)"
 }
 
-# old_milestones_on_02: a node already on 0.2 with the 0.1 milestones.json
-# would not start again; remove that file (by hash).
-old_milestones_on_02() {
-    tag_ge "$(installed_tag)" "$JOIN_TAG" || return 0
-    remove_old_milestones
-}
-
 cmd_upgrade() {
     local tag=latest backup_db=0 sync_wait=1800 rollback=0
     while [ $# -gt 0 ]; do
@@ -1606,7 +1626,7 @@ cmd_upgrade() {
     [[ $sync_wait =~ ^[0-9]+$ ]] || die "--sync-wait needs seconds"
     need_linux
     need_hw
-    need_cmds jq
+    need_cmds jq curl tar sha256sum gpg
     hw_has_update || die "this Heartwood is older than $MIN_TAG and has no 'heartwood update': upgrade it by hand once (docs: Upgrade by hand), then use root-control update core"
     upgrade_native "$tag" "$backup_db" "$sync_wait" "$rollback"
 }
