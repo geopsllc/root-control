@@ -84,25 +84,26 @@ rcontrol update core
 - `update core [--tag TAG] [--backup-db] [--sync-wait S] [--rollback]`
   upgrades Heartwood, but only if the newest release (or `--tag`) is not the
   one installed.
-  It hands the work to Heartwood's own `heartwood update`. That checks the
-  signed release channel and the ML-DSA-65 signature, swaps the binary and
-  keeps the old one as `heartwood.prev`. It then restarts the running roles in
-  the safe order: forger, relay, wait for sync, forger.
-  A forger that was stopped stays stopped, for example because its keys now
-  forge on another machine.
-  - `--backup-db` stops the node, copies the database and then updates,
-    because `heartwood update` has no database copy.
-  - `--rollback` puts `heartwood.prev` back. A rollback to 0.1 is refused once
-    the relay is at height 36,000 or above.
-  - `--sync-wait` defaults to 30 minutes, as the 0.2 release notes advise.
-  - **`milestones.json`:** `heartwood update` replaces only the binary. So
-    `update core` also checks the target release's signed join bundle. If its
-    `milestones.json` differs from the one in `crypto/`, or `crypto/` has
-    none, it stops the node, updates the binary without a restart, installs
-    the new `milestones.json` (the old one is kept as
-    `milestones.json.bak-<time>`) and starts the relay, then the forger after
-    sync. Otherwise it runs `heartwood update` with `--restart-<role>` for each
-    running role. A release without a join bundle leaves the file as it is.
+  Heartwood's own `heartwood update` checks the signed release channel and the
+  ML-DSA-65 signature, swaps the binary and keeps the old one as
+  `heartwood.prev`. The running node isn't touched by that.
+  - **Restart:** if the update succeeded, it ends with the same restart as
+    `restart safe`, between your forging slots (see Restart between slots). If
+    the update failed, nothing is restarted: run `update core` again to retry.
+  - **No slot to protect:** a host that runs only the relay or only the forger,
+    or a validator without a seat, is restarted at once. What was stopped stays
+    stopped, such as a forger whose keys now forge on another machine.
+  - **Ctrl+C while it waits, or a refused restart:** the new release stays
+    installed and the node runs on with the old one until you restart it.
+  - **A release that doesn't start:** the previous one is put back and started.
+  - `--backup-db` copies the database while the node is stopped for the
+    restart. A copy that takes longer than the gap can cost a slot.
+  - `--rollback` puts `heartwood.prev` back and restarts at once. A rollback to
+    0.1 is refused once the relay is at height 36,000 or above.
+  - `--sync-wait` is how long to watch the restart: 30 minutes by default.
+  - **`milestones.json`:** from 0.2.1 on, Heartwood moves this file away itself
+    and uses its built-in copy. Coming from 0.2.0, `update core` replaces the
+    file with the one from the release's signed join bundle.
 
 The server needs `git curl tar sha256sum jq gpg` and systemd. On Debian or Ubuntu:
 
@@ -222,7 +223,7 @@ consensus keys off relay-only hosts.
 | `logs [relay\|forger] [LINES]` | Follows the logs live, like `tail -f`: with no role, the relay and forger logs in one stream; with a role, only that one. Every line starts with its role, `[relay]`, `[forger]` or `[systemd]` (coloured on a terminal), in place of the journal's date and host. Heartwood's own timestamp follows the label. Add a number to print the last LINES lines and exit instead. Reads the journal, or `~/.local/state/heartwood/<net>/*-current.log` without systemd |
 | `start\|stop\|restart [relay\|forger\|all]` | Start order is relay, then forger. Stop order is forger, then relay |
 | `restart safe [dry]` | Restarts the relay and the forger between your forging slots, then shows each startup step until new blocks arrive. `dry` shows the slots and restarts nothing (see Restart between slots) |
-| `update core [--tag TAG] [--backup-db] [--sync-wait S] [--rollback]` (or `upgrade`) | Does nothing if that release is already installed. Otherwise runs `heartwood update` and restarts the running roles, or with `--backup-db` stops the node, copies the database, updates and starts the relay, then the forger after sync (see Update) |
+| `update core [--tag TAG] [--backup-db] [--sync-wait S] [--rollback]` (or `upgrade`) | Does nothing if that release is already installed. Otherwise updates Heartwood, then restarts it between your forging slots (see Update) |
 | `backup [DIR]` | A 0600 tarball of the key files, `node-key.json`, `validators.json`, `app.json`, `peers.json`, `.env` and `crypto/`, written to `~/heartwood-backups` |
 | `log-level [LEVEL] [--file\|--all] [--no-restart]` | With no level, shows both levels. With a level, it sets the console level, which is what `logs` shows. `--file` sets instead the `-current.log` level, which the doctor reads; keep it at `info` or `debug`. `--all` sets both. It then offers to restart the running relay and forger so the level takes effect. Levels: debug, info, notice, warning, error, critical, alert, emergency |
 | `doctor-ignore [CHECK...] [--remove]` | A per-host list of doctor checks whose warnings `status` leaves out, such as `host.resources` on a small test VM. Failures are always shown. With no check, it lists the hidden ones |
@@ -241,7 +242,8 @@ heights and store layout changes.
 ### Restart between slots
 
 `rcontrol restart safe` restarts the relay and the forger at a moment when your
-validator has no forging slot coming up. It runs only when you type it.
+validator has no forging slot coming up. It runs only when you type it,
+or at the end of an `update core` you started.
 
 - **When it restarts:** the last block is current and not your own, and your
   next slot is at least 60 seconds plus 2 slots away. A restart took 20 to 32
@@ -291,8 +293,10 @@ Version 0.1, testnet only.
   `update core` with the `milestones.json` swap in a throwaway home. `forger-enable` (with and
   without `--never-signed`) was run in a throwaway home with systemd stubbed.
   `restart safe dry` ran on a live validator, its slot calculation matched 599
-  of 599 forged blocks, and `restart safe` ran against a simulated node.
-- **Not tested yet:** `restart safe` on a live validator; `forger-enable` starting a real first-time forger;
+  of 599 forged blocks, and `restart safe` and the end of
+  `update core` ran against a simulated node.
+- **Not tested yet:** `restart safe` and the new `update core` on a live
+  validator; `forger-enable` starting a real first-time forger;
   `update core` installing a new release, and `--rollback`; split hosts
   on a real network; and a reboot.
 

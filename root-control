@@ -1691,6 +1691,19 @@ safe_plan() {
 
 safe_die() { spin_close; die "$*"; }
 
+# After an update (UPDATED=release tag): an exit before the restart leaves the
+# new release installed and the old one running, so say what to do.
+UPDATED=; SAFE_WAITING=0
+safe_exit() {
+    local rc=$?
+    spin_close
+    if [ -n "$UPDATED" ] && [ "$SAFE_WAITING" = 1 ] && [ "$rc" -ne 0 ]; then
+        info "Heartwood $UPDATED is installed, but the node still runs the old release"
+        info "restart it later: root-control restart safe (or root-control restart, at once)"
+    fi
+    cleanup
+}
+
 safe_wait() { # returns when a restart fits
     local start tick=0 fails=0 text='Reading the forging order' said='' why key
     start=$(now_ms); S_HEIGHT=0
@@ -1698,6 +1711,10 @@ safe_wait() { # returns when a restart fits
         if [ $((tick % 10)) = 0 ]; then
             if slots_read; then
                 fails=0
+                if [ -n "$UPDATED" ] && [ "$S_MATCH" = 1 ] && [ "${#S_OURS[@]}" -eq 0 ]; then
+                    spin_done "No seat in round $S_ROUND: no slot to protect" "$(($(now_ms) - start))"
+                    return
+                fi
                 why=$(slots_refusal); [ -z "$why" ] || safe_die "$why"
                 slots_judge
                 if [ "$S_SAFE" = 1 ]; then
@@ -1730,6 +1747,53 @@ log_time() {
         | awk -v since="$2" -v text="$3" '!at && $1 * 1000 >= since && index($0, text) { at = $1 * 1000 } END { if (at) printf "%.0f", at }'
 }
 
+# started_at ROLE: when its unit's process last started (Unix seconds, 0 unknown).
+started_at() {
+    date -d "$(systemctl --user show -p ExecMainStartTimestamp --value "$(unit_name "$1")" 2>/dev/null)" +%s 2>/dev/null || echo 0
+}
+
+# role_crashed ROLE SINCE_MS: started since then, it failed or systemd started
+# it again and again. (Before that start the counters are the old process's.)
+role_crashed() {
+    local s n
+    [ "$(started_at "$1")" -ge $(($2 / 1000)) ] || return 1
+    s=$(systemctl --user show -p ActiveState,NRestarts "$(unit_name "$1")" 2>/dev/null) || return 1
+    n=$(sed -n 's/^NRestarts=//p' <<<"$s")
+    grep -qx 'ActiveState=failed' <<<"$s" || [ "${n:-0}" -ge 3 ]
+}
+
+# not_started ROLE: a role that does not start ends the run; after an update the
+# previous release is put back first, as `heartwood update --restart` does.
+not_started() {
+    [ -n "$UPDATED" ] || safe_die "the $1 did not start: root-control logs $1"
+    spin_clear
+    undo_update "the $1 does not start on $UPDATED (root-control logs $1)"
+}
+
+undo_update() { # undo_update WHY: previous binary back, the units that ran start on it
+    local r
+    trap '' INT TERM
+    spin_close
+    warn "$1: putting the previous release back"
+    for r in forger relay; do
+        in_list "$r" "${RAN[@]}" && systemctl --user stop "$(unit_name "$r")" 2>/dev/null
+    done
+    if ! "$HW" update --network "$NET" --rollback --yes --no-restart; then
+        # A binary that does not run at all cannot roll itself back.
+        if "$HW" version >/dev/null 2>&1 || ! mv -f "$HW.prev" "$HW"; then
+            die "could not put it back; the node is stopped: root-control logs, then root-control start"
+        fi
+    fi
+    for r in "${RAN[@]}"; do
+        systemctl --user reset-failed "$(unit_name "$r")" 2>/dev/null || true
+        systemctl --user start "$(unit_name "$r")" || true
+    done
+    UPDATED=
+    wait_api 300 || die "the update was undone, but the relay does not answer: root-control logs relay"
+    die "the update was undone: the node runs $(installed_tag) again"
+}
+in_list() { local x=$1 y; shift; for y in "$@"; do [ "$x" != "$y" ] || return 0; done; return 1; }
+
 safe_follow() { # safe_follow START_MS OLD_RELAY_PID: watch the restart to the end
     local start=$1 old_pid=$2 since=$1 i=0 tick=0 at r height=0 hidden=0 pid forger_at=
     local texts=("Stopping the node" "Loading the stored chain" "Syncing the missed blocks" "Starting the forger" "Waiting for the next block")
@@ -1738,8 +1802,7 @@ safe_follow() { # safe_follow START_MS OLD_RELAY_PID: watch the restart to the e
     while [ "$i" -lt 5 ]; do
         if [ $((tick % 10)) = 9 ]; then
             for r in relay forger; do
-                [ "$(systemctl --user is-active "$(unit_name "$r")" 2>/dev/null)" != failed ] \
-                    || safe_die "the $r did not start: root-control logs $r"
+                if role_crashed "$r" "$start"; then not_started "$r"; fi
             done
             while [ "$i" -lt 4 ]; do
                 at=$(log_time "${ends[i]%%|*}" "$start" "${ends[i]#*|}")
@@ -1779,7 +1842,7 @@ safe_follow() { # safe_follow START_MS OLD_RELAY_PID: watch the restart to the e
 }
 
 cmd_restart_safe() { # restart safe [dry]
-    local r start pid
+    local r
     case "${1:-}" in ''|dry) ;; *) die "usage: root-control restart safe [dry]" ;; esac
     [ $# -le 1 ] || die "usage: root-control restart safe [dry]"
     need_cmds jq curl sha256sum
@@ -1788,22 +1851,87 @@ cmd_restart_safe() { # restart safe [dry]
         unit_exists "$r" || die "no $r service on this host: 'restart safe' needs the relay and the forger here"
         unit_active "$r" || die "the $r is not running: use root-control start $r"
     done
-    slots_open
-    if [ "${1:-}" = dry ]; then safe_plan; return; fi
+    if [ "${1:-}" = dry ]; then slots_open; safe_plan; return; fi
 
+    RAN=(relay forger)
+    safe_run ''
+}
+
+# safe_run BACKUP: wait for a gap, restart both units, watch them come back.
+# BACKUP=1 copies the database while the node is stopped.
+RAN=()
+safe_run() {
+    local start pid
     step "Restart between slots"
-    trap 'spin_close; cleanup' EXIT
+    SAFE_WAITING=1
+    trap safe_exit EXIT
     trap 'spin_close; info "cancelled: nothing was restarted"; exit 130' INT TERM
+    slots_open
     spin_open
     safe_wait
+    SAFE_WAITING=0
     pid=$(systemctl --user show -p MainPID --value "$(unit_name relay)")
     trap 'spin_close; info "stopped watching: the restart goes on (root-control status)"; exit 130' INT TERM
     start=$(now_ms)
-    # Handed to systemd as one job, so nothing here can leave it half done. Both
-    # stop together; the forger starts after the relay and waits for its sync.
-    systemctl --user restart --no-block "$(unit_name relay)" "$(unit_name forger)" \
-        || safe_die "systemd refused the restart: root-control status"
+    if [ "$1" = 1 ]; then
+        copy_stopped
+        systemctl --user start --no-block "$(unit_name relay)" "$(unit_name forger)"
+    else
+        # Handed to systemd as one job, so nothing here can leave it half done.
+        # Both stop together; the forger starts after the relay and waits for
+        # its sync.
+        systemctl --user restart --no-block "$(unit_name relay)" "$(unit_name forger)"
+    fi || safe_die "systemd refused the restart: root-control status"
     safe_follow "$start" "$pid"
+}
+
+# copy_stopped: stop the units that ran and copy the database. Ctrl+C waits:
+# it must not leave the node stopped.
+copy_stopped() {
+    local r b
+    b=$HOME/heartwood-database-backup-$NET-$(date -u +%Y%m%dT%H%M%SZ)
+    trap '' INT TERM
+    spin_clear
+    for r in forger relay; do
+        ! in_list "$r" "${RAN[@]}" || systemctl --user stop "$(unit_name "$r")"
+    done
+    info "node stopped, copying the database to $b"
+    cp -a "$DATA_DIR/database" "$b" || undo_update "the database copy failed"
+    ok "database copy in $b"
+    trap 'spin_close; info "stopped watching: the restart goes on (root-control status)"; exit 130' INT TERM
+}
+
+# plain_run BACKUP: restart the units in RAN at once (no validator slots known
+# on this host) and wait until they are up and the relay is synced.
+plain_run() {
+    local r start now tick=0 done=0
+    step "Restart the ${RAN[*]}"
+    trap safe_exit EXIT
+    trap 'spin_close; info "stopped watching: the restart goes on (root-control status)"; exit 130' INT TERM
+    start=$(now_ms)
+    if [ "$1" = 1 ]; then copy_stopped; fi
+    for r in "${RAN[@]}"; do
+        systemctl --user restart --no-block "$(unit_name "$r")" || safe_die "systemd refused the restart: root-control status"
+    done
+    spin_open
+    while [ "$done" = 0 ]; do
+        # From 5 s on, so that the stopping relay's API is not taken for the new one.
+        if [ $((tick % 10)) = 9 ] && [ "$tick" -ge 50 ]; then
+            done=1
+            for r in "${RAN[@]}"; do
+                if role_crashed "$r" "$start"; then not_started "$r"; fi
+                unit_active "$r" || done=0
+            done
+            if in_list relay "${RAN[@]}" && [ "$(api_status 2>/dev/null | jq -r '.sync_status.synced // false')" != true ]; then done=0; fi
+            now=$(now_ms)
+            [ "$done" = 1 ] || [ $((now - start)) -lt $((RECOVER_LIMIT * 1000)) ] \
+                || safe_die "not back after $(span $((RECOVER_LIMIT * 1000))): root-control status, root-control logs"
+        fi
+        spin_line "Restarting the ${RAN[*]}" "$start"
+        tick=$((tick + 1)); sleep 0.1
+    done
+    spin_done "${RAN[*]} running$(! in_list relay "${RAN[@]}" || echo " and synced")" "$(($(now_ms) - start))"
+    spin_close
 }
 
 # release_milestones TAG: verify TAG's join bundle (GPG-signed SHA256SUMS,
@@ -1855,14 +1983,16 @@ restart_flags() {
     [ "${#RESTART_FLAGS[@]}" -gt 0 ] || RESTART_FLAGS=(--no-restart)
 }
 
-# upgrade_native TAG BACKUP_DB SYNC_WAIT ROLLBACK: `heartwood update` downloads, checks the ML-DSA-65 signed release and the
-# signed channel, swaps the binary (keeping heartwood.prev) and restarts the
-# running roles in the safe order. It never starts a forger that was stopped.
+# upgrade_native TAG BACKUP_DB SYNC_WAIT ROLLBACK: `heartwood update` downloads,
+# checks the ML-DSA-65 signed release and the signed channel and swaps the
+# binary (keeping heartwood.prev). Then what ran is restarted, between slots
+# when the relay and the forger run here. A stopped forger is never started.
 upgrade_native() {
     local tag=$1 backup_db=$2 sync_wait=$3 rollback=$4 j avail inst newest rc=0 target swap=0
     local args=(--network "$NET")
     [ "$YES" = 1 ] && args+=(--yes)
     if [ "$rollback" = 1 ]; then
+        [ -x "$HW.prev" ] || die "no $HW.prev: there is no previous release to go back to"
         step "Roll Heartwood back to heartwood.prev"
         # 0.2.0 switches to protocol 3 at height 36,000: no way back to 0.1 after it.
         local prev h
@@ -1885,67 +2015,88 @@ upgrade_native() {
         j=$("$HW" update --check --network "$NET" --json) || die "heartwood update --check failed"
         inst=$(jq -r '.installed // empty' <<<"$j"); newest=$(jq -r '.newest // empty' <<<"$j")
         avail=$(jq -r '.update_available' <<<"$j")
-        if [ "$avail" != true ]; then ok "Heartwood is already $inst: nothing to update"; return; fi
+        if [ "$avail" != true ]; then ok "Heartwood is already $inst: nothing to update"; running_old; return; fi
         step "Update Heartwood $inst -> $newest"
         target=$newest
     else
         [[ $tag =~ ^v[0-9A-Za-z.+-]+$ ]] || die "bad release tag '$tag'"
         tag_ge "$tag" "$MIN_TAG" || die "$tag is older than $MIN_TAG, the oldest release root-control supports"
         inst=$(installed_tag)
-        if [ "$inst" = "$tag" ]; then ok "Heartwood is already $tag: nothing to update"; return; fi
+        if [ "$inst" = "$tag" ]; then ok "Heartwood is already $tag: nothing to update"; running_old; return; fi
         step "Update Heartwood ${inst:-?} -> $tag"
         args+=(--to "$tag")
         target=$tag
     fi
     info "read the release announcement first (activation heights, store layout changes)"
-    # The binary and the release's milestones.json go together: heartwood
-    # update replaces only the binary, so a changed milestones.json is put in
-    # place here, between the binary swap and the restart.
-    release_milestones "$target"
-    if [ -n "$NEW_MILESTONES" ] && ! cmp -s "$NEW_MILESTONES" "$CONF_DIR/crypto/milestones.json"; then
-        swap=1
-        info "$target ships a new milestones.json: it is put in place with the binary"
+    # What runs now is restarted after the install; what is stopped stays so.
+    local r native=0
+    RAN=()
+    restart_flags
+    for r in "${RESTART_FLAGS[@]}"; do
+        r=${r#--restart-}
+        case "$r" in
+            --no-restart) ;;
+            relay|forger) if hw_role_online "$r" || ! unit_exists "$r"; then native=1; else RAN+=("$r"); fi ;;
+            *) native=1 ;;
+        esac
+    done
+    if [ "$backup_db" = 1 ]; then
+        [ "$native" = 0 ] || die "--backup-db needs the relay and the forger as systemd units"
+        [ -d "$DATA_DIR/database" ] || die "no database in $DATA_DIR"
+        [ "$(df -Pk "$HOME" | awk 'NR == 2 { print $4 }')" -gt "$(du -sk "$DATA_DIR/database" | cut -f1)" ] \
+            || die "not enough free space in $HOME for a copy of the database"
+        # The copy asked for is the backup that heartwood asks for on a store change.
+        confirm "    Install $target, then stop the node, copy the database and start again?" || die "stopped"
+        [ "$YES" = 1 ] || args+=(--yes)
     fi
-    if [ "$backup_db" = 1 ] || [ "$swap" = 1 ]; then
-        # Stop, [copy the database], update without restart, [milestones], start.
-        local forger_ran=0 b what="replace the binary"
-        if unit_exists forger && systemctl --user is-active --quiet "$(unit_name forger)"; then forger_ran=1; fi
-        [ "$backup_db" = 1 ] && what="copy the database, $what"
-        confirm "    Stop the node(s), $what and start again?" || die "stopped"
-        role_stop forger
-        role_stop relay
-        if [ "$backup_db" = 1 ] && [ -d "$DATA_DIR/database" ]; then
-            b=$HOME/heartwood-database-backup-$NET-$(date -u +%Y%m%dT%H%M%SZ)
-            info "copying the database to $b (can take a while)"
-            cp -a "$DATA_DIR/database" "$b"
-            ok "database copy in $b"
-        fi
-        [ "$YES" = 1 ] || args+=(--yes)   # we asked above
-        "$HW" update "${args[@]}" --no-restart || rc=$?
-        if [ "$rc" = 0 ]; then
-            [ "$swap" = 0 ] || put_milestones
-        else
-            warn "heartwood update exited $rc: milestones.json left as it is; starting the relay on the binary in place"
-        fi
-        if unit_exists relay; then
-            role_start relay
-            wait_api 300 || warn "relay API did not come up: root-control logs relay"
-            if wait_synced "$sync_wait"; then
-                ok "relay synced"
-                [ "$forger_ran" = 0 ] || role_start forger
-            else
-                warn "relay not synced after ${sync_wait}s: start the forger once it is (root-control start forger)"
-            fi
-            check_chain || true
-        fi
-        [ "$rc" = 0 ] || die "update failed; the node runs $("$HW" version 2>/dev/null)"
-    else
-        restart_flags
+    # From 0.2.1 on `heartwood update` moves crypto/milestones.json away and the
+    # release's own copy is used. The updater of 0.2.0 leaves the file, and the
+    # new release refuses one that differs from its own.
+    if [ -f "$CONF_DIR/crypto/milestones.json" ] && ! tag_ge "${inst:-v0}" v0.2.1-testnet.1; then
+        release_milestones "$target"
+        if [ -n "$NEW_MILESTONES" ] && ! cmp -s "$NEW_MILESTONES" "$CONF_DIR/crypto/milestones.json"; then swap=1; fi
+    fi
+    if [ "$native" = 1 ]; then
+        # Roles that are not our units: heartwood restarts them itself, at once.
+        info "not all roles run as systemd units of root-control: heartwood restarts them, without waiting for a slot"
         "$HW" update "${args[@]}" "${RESTART_FLAGS[@]}" --sync-timeout "${sync_wait}s" || rc=$?
         [ "$rc" = 0 ] || die "heartwood update exited $rc (a forger it left stopped stays stopped: root-control status)"
-        [ "${RESTART_FLAGS[0]}" = --no-restart ] || check_chain || true
+        ok "Heartwood $(installed_tag) installed (previous binary kept as $HW.prev)"
+        return
     fi
-    ok "Heartwood $(installed_tag) installed (previous binary kept as $HW.prev)"
+    # The new file is renamed over the path: running nodes keep the old one.
+    "$HW" update "${args[@]}" --no-restart || rc=$?
+    [ "$rc" = 0 ] || die "the update failed (heartwood update exited $rc): nothing was restarted. Run update core again to retry"
+    [ "$(installed_tag)" != "$inst" ] || die "Heartwood is still $inst after the update: nothing was restarted. Run update core again to retry"
+    target=$(installed_tag)
+    [ "$swap" = 0 ] || put_milestones
+    ok "Heartwood $target installed (previous binary kept as $HW.prev)"
+
+    RECOVER_LIMIT=$sync_wait
+    UPDATED=$target
+    if [ "${#RAN[@]}" -eq 0 ]; then
+        [ "$backup_db" = 0 ] || copy_stopped
+        info "nothing was running: root-control start"
+        return
+    fi
+    if [ "${RAN[*]}" = "relay forger" ]; then safe_run "$backup_db"; else plain_run "$backup_db"; fi
+    if in_list relay "${RAN[@]}"; then
+        check_chain || true
+        r=$(api_status 2>/dev/null | jq -r '.metadata.software_version // empty') || r=
+        [ "$r" = "$("$HW" version 2>/dev/null)" ] || warn "the relay reports version ${r:-?}, not $("$HW" version 2>/dev/null): check its unit's ExecStart"
+    fi
+}
+
+# running_old: names the units still running a binary replaced since they started.
+running_old() {
+    local r at changed out=()
+    changed=$(stat -c %Z -- "$(readlink -f -- "$HW")") || return 0
+    for r in relay forger; do
+        if ! unit_exists "$r" || ! unit_active "$r"; then continue; fi
+        at=$(started_at "$r")
+        if [ "$at" != 0 ] && [ "$at" -lt "$changed" ]; then out+=("$r"); fi
+    done
+    [ "${#out[@]}" -eq 0 ] || info "still on the previous release: ${out[*]}. Restart: root-control restart safe (or restart)"
 }
 
 cmd_upgrade() {
