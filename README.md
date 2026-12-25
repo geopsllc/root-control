@@ -87,8 +87,9 @@ rcontrol update core
   It hands the work to Heartwood's own `heartwood update`. That checks the
   signed release channel and the ML-DSA-65 signature, swaps the binary and
   keeps the old one as `heartwood.prev`. It then restarts the running roles in
-  the safe order: forger, relay, wait for sync, forger. It never starts a
-  forger that was stopped.
+  the safe order: forger, relay, wait for sync, forger.
+  A forger that was stopped stays stopped, for example because its keys now
+  forge on another machine.
   - `--backup-db` stops the node, copies the database and then updates,
     because `heartwood update` has no database copy.
   - `--rollback` puts `heartwood.prev` back. A rollback to 0.1 is refused once
@@ -100,8 +101,8 @@ rcontrol update core
     none, it stops the node, updates the binary without a restart, installs
     the new `milestones.json` (the old one is kept as
     `milestones.json.bak-<time>`) and starts the relay, then the forger after
-    sync. Otherwise it runs `heartwood update --restart`. A release without a
-    join bundle leaves the file as it is.
+    sync. Otherwise it runs `heartwood update` with `--restart-<role>` for each
+    running role. A release without a join bundle leaves the file as it is.
 
 The server needs `git curl tar sha256sum jq gpg` and systemd. On Debian or Ubuntu:
 
@@ -220,7 +221,7 @@ consensus keys off relay-only hosts.
 | `status [--doctor]` | Unit states, height, target, stage, synced, finalized height, genesis and chain id check, relay and forger status, signing record, and a doctor brief. The brief lists failures and warnings that aren't hidden, and leaves out UNKNOWN results: most are checks the doctor can't run as the node's user. `--doctor` prints the full doctor output |
 | `logs [relay\|forger] [LINES]` | Follows the logs live, like `tail -f`: with no role, the relay and forger logs in one stream; with a role, only that one. Every line starts with its role, `[relay]`, `[forger]` or `[systemd]` (coloured on a terminal), in place of the journal's date and host. Heartwood's own timestamp follows the label. Add a number to print the last LINES lines and exit instead. Reads the journal, or `~/.local/state/heartwood/<net>/*-current.log` without systemd |
 | `start\|stop\|restart [relay\|forger\|all]` | Start order is relay, then forger. Stop order is forger, then relay |
-| `update core [--tag TAG] [--backup-db] [--sync-wait S] [--rollback]` (or `upgrade`) | Does nothing if that release is already installed. Otherwise runs `heartwood update --restart`, or with `--backup-db` stops the node, copies the database, updates and starts the relay, then the forger after sync (see Update) |
+| `update core [--tag TAG] [--backup-db] [--sync-wait S] [--rollback]` (or `upgrade`) | Does nothing if that release is already installed. Otherwise runs `heartwood update` and restarts the running roles, or with `--backup-db` stops the node, copies the database, updates and starts the relay, then the forger after sync (see Update) |
 | `backup [DIR]` | A 0600 tarball of the key files, `node-key.json`, `validators.json`, `app.json`, `peers.json`, `.env` and `crypto/`, written to `~/heartwood-backups` |
 | `log-level [LEVEL] [--file\|--all] [--no-restart]` | With no level, shows both levels. With a level, it sets the console level, which is what `logs` shows. `--file` sets instead the `-current.log` level, which the doctor reads; keep it at `info` or `debug`. `--all` sets both. It then offers to restart the running relay and forger so the level takes effect. Levels: debug, info, notice, warning, error, critical, alert, emergency |
 | `doctor-ignore [CHECK...] [--remove]` | A per-host list of doctor checks whose warnings `status` leaves out, such as `host.resources` on a small test VM. Failures are always shown. With no check, it lists the hidden ones |

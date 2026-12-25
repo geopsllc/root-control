@@ -1520,6 +1520,23 @@ put_milestones() {
     ok "crypto/milestones.json from the release's join bundle ($(sha256sum "$m" | cut -c1-12)…)"
 }
 
+# restart_flags: fill RESTART_FLAGS with the --restart-<role> of each running
+# role. Plain `heartwood update --restart` also starts stopped roles, forgers
+# included: a second signer if the keys now forge on another machine.
+restart_flags() {
+    local role out
+    RESTART_FLAGS=()
+    for role in relay forger core indexer; do
+        out=$("$HW" "$role" status --network "$NET" 2>/dev/null) || out=
+        if grep -Eq '\b(online|launching)\b' <<<"$out"; then
+            RESTART_FLAGS+=("--restart-$role")
+        elif unit_exists "$role"; then
+            info "the $role is not running: it stays stopped"
+        fi
+    done
+    [ "${#RESTART_FLAGS[@]}" -gt 0 ] || RESTART_FLAGS=(--no-restart)
+}
+
 # upgrade_native TAG BACKUP_DB SYNC_WAIT ROLLBACK: `heartwood update` downloads, checks the ML-DSA-65 signed release and the
 # signed channel, swaps the binary (keeping heartwood.prev) and restarts the
 # running roles in the safe order. It never starts a forger that was stopped.
@@ -1540,7 +1557,8 @@ upgrade_native() {
             warn "heartwood.prev is $prev (0.1): rolling back is only possible before height 36,000"
             confirm "    Roll back to $prev anyway?" || die "stopped"
         fi
-        "$HW" update "${args[@]}" --rollback --restart || rc=$?
+        restart_flags
+        "$HW" update "${args[@]}" --rollback "${RESTART_FLAGS[@]}" || rc=$?
         [ "$rc" = 0 ] || die "heartwood update --rollback exited $rc"
         info "check every role: a forger that was stopped stays stopped (root-control status)"
         return
@@ -1604,9 +1622,10 @@ upgrade_native() {
         fi
         [ "$rc" = 0 ] || die "update failed; the node runs $("$HW" version 2>/dev/null)"
     else
-        "$HW" update "${args[@]}" --restart --sync-timeout "${sync_wait}s" || rc=$?
+        restart_flags
+        "$HW" update "${args[@]}" "${RESTART_FLAGS[@]}" --sync-timeout "${sync_wait}s" || rc=$?
         [ "$rc" = 0 ] || die "heartwood update exited $rc (a forger it left stopped stays stopped: root-control status)"
-        check_chain || true
+        [ "${RESTART_FLAGS[0]}" = --no-restart ] || check_chain || true
     fi
     ok "Heartwood $(installed_tag) installed (previous binary kept as $HW.prev)"
 }
