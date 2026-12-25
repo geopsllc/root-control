@@ -798,7 +798,10 @@ _root_control() {
             case "$prev" in --tag|--sync-wait) ;; *) words="--tag --backup-db --sync-wait --rollback" ;; esac ;;
         status) words="--doctor" ;;
         logs) words="relay forger" ;;
-        start|stop|restart) [ "$n" -eq 1 ] && words="relay forger all" ;;
+        start|stop) [ "$n" -eq 1 ] && words="relay forger all" ;;
+        restart)
+            if [ "$n" -eq 1 ]; then words="relay forger all safe"
+            elif [ "$n" -eq 2 ] && [ "$prev" = safe ]; then words="dry"; fi ;;
         log-level) words="debug info notice warning error critical alert emergency --file --all --no-restart" ;;
         doctor-ignore)
             words="--remove $("$HOME/.local/bin/heartwood" doctor checks 2>/dev/null | awk '{print $1}')" ;;
@@ -1486,7 +1489,322 @@ cmd_stop() {
     done
 }
 
-cmd_restart() { cmd_stop "${1:-all}"; cmd_start "${1:-all}"; }
+cmd_restart() {
+    if [ "${1:-}" = safe ]; then shift; cmd_restart_safe "$@"; return; fi
+    cmd_stop "${1:-all}"; cmd_start "${1:-all}"
+}
+
+# -------------------------------------------------- restart between slots ---
+# `restart safe` restarts the relay and the forger when our validator's next
+# slot is far enough away. A round is SEATS slots, and every seated validator
+# has one of them. The order of a round is fixed by its first block and served
+# by the relay (/round/validators). The next round's order still depends on the
+# votes at its start, so only the current round decides: the time up to our
+# slot, or up to the end of the round once our slot is behind us.
+
+RESTART_GAP=${ROOT_CONTROL_RESTART_GAP:-60}   # seconds; a restart took 20 to 32 s
+RECOVER_LIMIT=600                             # seconds to watch a restart
+
+now_ms() { local t=${EPOCHREALTIME/[^0-9]/}; printf '%s' "$((t / 1000))"; }
+clock_of() { printf '%(%H:%M:%S)T' "$(($1 / 1000))"; }
+span() { # span MS -> 45s | 3m 05s
+    local s=$((($1 + 500) / 1000))
+    [ "$s" -gt 0 ] || s=0
+    if [ "$s" -lt 60 ]; then printf '%ds' "$s"; else printf '%dm %02ds' "$((s / 60))" "$((s % 60))"; fi
+}
+
+# One live line on a terminal; without one only the finished steps are printed.
+SPIN_TTY=0; SPIN_I=0; SPIN_STTY=; SPIN_FRAMES=('|' / - "\\")
+spin_open() {
+    [ -t 1 ] && [ "${TERM:-dumb}" != dumb ] || return 0
+    SPIN_TTY=1
+    case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in *[Uu][Tt][Ff]*) SPIN_FRAMES=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏) ;; esac
+    # No ^C on the screen while the line is live.
+    if [ -t 0 ] && SPIN_STTY=$(stty -g 2>/dev/null); then stty -echoctl 2>/dev/null || true; fi
+    printf '\e[?25l'
+}
+spin_line() { # spin_line TEXT SINCE_MS
+    [ "$SPIN_TTY" = 1 ] || return 0
+    local cols t
+    cols=$(tput cols 2>/dev/null) || cols=80
+    t="$1 ($(span "$(($(now_ms) - $2))"))"
+    printf '\r\e[K    %s%s%s %s' "$C_ACC" "${SPIN_FRAMES[SPIN_I % ${#SPIN_FRAMES[@]}]}" "$C_0" "${t:0:cols-7}"
+    SPIN_I=$((SPIN_I + 1))
+}
+spin_clear() { [ "$SPIN_TTY" = 0 ] || printf '\r\e[K'; }
+spin_close() {
+    [ "$SPIN_TTY" = 1 ] || return 0
+    spin_clear; printf '\e[?25h'
+    [ -z "$SPIN_STTY" ] || stty "$SPIN_STTY" 2>/dev/null || true
+    SPIN_TTY=0
+}
+spin_done() { spin_clear; ok "$1 ($(span "$2"))"; } # spin_done TEXT MS
+
+api_post() { # api_post ROUTE [EXTRA-JSON-FIELDS]
+    curl -fsS --max-time 5 -X POST -H 'Content-Type: application/json' \
+        -d "{\"network_identifier\": {\"blockchain\": \"iceroot\", \"network\": \"$NET\"}${2:+, $2}}" \
+        "http://127.0.0.1:$API_PORT/api/$1" 2>/dev/null
+}
+
+# slots_open: what stays the same during a run: our validators, epoch, slot time.
+slots_open() {
+    local c
+    OWN=$(jq -ce '[.validators[]?.address | select(type == "string")] | select(length > 0)' "$CONF_DIR/validators.json" 2>/dev/null) \
+        || die "no validator in $CONF_DIR/validators.json: nothing to protect, use root-control restart"
+    c=$(api_post network/configuration) || die "the node API on 127.0.0.1:$API_PORT does not answer: is the relay running?"
+    [ "$(jq -r '.milestone["finality.roundsBySlot"] // false' <<<"$c")" = true ] \
+        || die "this network does not count its rounds by slot: the next slot is unknown"
+    EPOCH_MS=$(jq -r '.epoch_unix * 1000' <<<"$c")
+    SLOT_MS=$(jq -r '.milestone.blockTime * 1000' <<<"$c")
+    [[ $EPOCH_MS =~ ^[0-9]+$ && $SLOT_MS =~ ^[1-9][0-9]*$ ]] || die "the node API gave no epoch or slot time"
+    NEED_MS=$((RESTART_GAP * 1000 + 2 * SLOT_MS))
+}
+slot_ms() { printf '%s' "$((EPOCH_MS + $1 * SLOT_MS))"; }
+
+# slots_read: the tip and our slots of its round, from one consistent answer.
+#   S_HEIGHT S_ROUND S_SLOT S_FIRST S_SEATS   tip, round and its first slot
+#   S_MATCH   the tip's producer is the validator the order names for its slot
+#   S_OURTIP  the tip is ours
+#   S_OURS    our slots of the round; S_RANKS, S_NAMES in the same order
+slots_read() {
+    local rv idx hash producer line ours ranks names
+    rv=$(api_post round/validators) || return 1
+    read -r idx hash < <(jq -r '"\(.block_identifier.index) \(.block_identifier.hash)"' <<<"$rv") || return 1
+    [[ $idx =~ ^[0-9]+$ ]] || return 1
+    producer=$(api_post block "\"block_identifier\": {\"index\": $idx, \"hash\": \"$hash\"}" \
+        | jq -r '.block.metadata.producer // empty') || return 1
+    [ -n "$producer" ] || return 1
+    line=$(jq -r --arg p "$producer" --argjson own "$OWN" --argjson epoch "$EPOCH_MS" --argjson ms "$SLOT_MS" '
+        (((.timestamp - $epoch) / $ms) | floor) as $slot
+        | ((.round - 1) * .seats) as $first
+        | ([.validators[] | select(.address as $a | $own | index($a) != null)] | sort_by(.forging_position)) as $ours
+        | [ .block_identifier.index, .round, $slot, $first, .seats,
+            (if any(.validators[]; .address == $p and .forging_position + $first == $slot) then 1 else 0 end),
+            (if ($own | index($p)) != null then 1 else 0 end),
+            ($ours | map(.forging_position + $first | tostring) | join(",") | if . == "" then "-" else . end),
+            ($ours | map(.rank | tostring) | join(",") | if . == "" then "-" else . end),
+            ($ours | map(.name) | join(",") | if . == "" then "-" else . end) ] | join(" ")' <<<"$rv") || return 1
+    read -r S_HEIGHT S_ROUND S_SLOT S_FIRST S_SEATS S_MATCH S_OURTIP ours ranks names <<<"$line"
+    IFS=, read -ra S_OURS <<<"${ours#-}"
+    IFS=, read -ra S_RANKS <<<"${ranks#-}"
+    IFS=, read -ra S_NAMES <<<"${names#-}"
+}
+
+# slots_judge: S_NEXT (our next slot of the round, or empty), S_UNTIL (when the
+# time free of our slots ends for certain), S_FREE, S_AGE, and S_SAFE=1 when the
+# tip is current, not our own block, and S_FREE is long enough.
+slots_judge() {
+    local s now
+    S_NEXT=
+    for s in "${S_OURS[@]}"; do [ "$s" -le "$S_SLOT" ] || { S_NEXT=$s; break; }; done
+    S_UNTIL=$(slot_ms "${S_NEXT:-$((S_FIRST + S_SEATS))}")
+    now=$(now_ms)
+    S_FREE=$((S_UNTIL - now)); S_AGE=$((now - $(slot_ms "$S_SLOT"))); S_SAFE=0
+    if [ "$S_AGE" -lt $((2 * SLOT_MS)) ] && [ "$S_OURTIP" = 0 ] && [ "$S_FREE" -ge "$NEED_MS" ]; then S_SAFE=1; fi
+}
+
+slots_refusal() { # prints why the slots cannot be trusted, or nothing
+    if [ "$S_MATCH" != 1 ]; then
+        echo "the producer of block $S_HEIGHT is not the one the forging order names: the next slot is unknown"
+    elif [ "${#S_OURS[@]}" -eq 0 ]; then
+        echo "your validator has no seat in round $S_ROUND, so it has no slot to protect: use root-control restart"
+    elif [ "$NEED_MS" -ge $((S_SEATS * SLOT_MS)) ]; then
+        echo "a restart gap of ${RESTART_GAP}s never fits in a round"
+    fi
+}
+
+# expected_position ROUND SEATS RANK: the place in ROUND's forging order of the
+# validator of that rank, if the rank holds: Heartwood's Durstenfeld shuffle
+# over a SHA-256 stream of the round number (docs/spec/blocks.md). For display.
+expected_position() {
+    local hex i j k=0 w limit t order=()
+    hex=$(printf '%s' "$1" | sha256sum); hex=${hex%% *}
+    for ((i = 0; i < $2; i++)); do order[i]=$i; done
+    for ((i = $2 - 1; i > 0; i--)); do
+        limit=$((4294967296 - 4294967296 % (i + 1)))
+        while :; do
+            if [ "$k" = 8 ]; then
+                # shellcheck disable=SC2001
+                hex=$(printf '%b' "$(sed 's/../\\x&/g' <<<"$hex")" | sha256sum); hex=${hex%% *}; k=0
+            fi
+            t=${hex:k*8:8}; k=$((k + 1))
+            w=$((16#${t:6:2}${t:4:2}${t:2:2}${t:0:2}))
+            [ "$w" -ge "$limit" ] || break
+        done
+        j=$((w % (i + 1))); t=${order[i]}; order[i]=${order[j]}; order[j]=$t
+    done
+    for ((i = 0; i < $2; i++)); do
+        if [ "${order[i]}" = $(($3 - 1)) ]; then printf '%s' "$i"; return; fi
+    done
+}
+
+safe_plan() {
+    local why s r rank i mark verdict free after slots=() rounds=()
+    slots_read || die "the node API on 127.0.0.1:$API_PORT does not answer as expected"
+    why=$(slots_refusal); [ -z "$why" ] || die "$why"
+    slots_judge
+    step "Restart between slots (dry run: nothing is restarted)"
+    info "validator ${S_NAMES[*]}, round $S_ROUND, height $S_HEIGHT"
+    info "needs $(span "$NEED_MS") free: ${RESTART_GAP}s to restart, 2 slots of margin"
+    local until="next slot at"
+    [ -n "$S_NEXT" ] || until="no slot before round $((S_ROUND + 1)) at"
+    if [ "$S_SAFE" = 1 ]; then
+        info "now: $until $(clock_of "$S_UNTIL"), in $(span "$S_FREE"): ${C_OK}it would restart right away$C_0"
+    elif [ "$S_AGE" -ge $((2 * SLOT_MS)) ]; then
+        info "now: the last block is $(span "$S_AGE") old: it would wait for a new one"
+    elif [ "$S_OURTIP" = 1 ]; then
+        info "now: the last block is yours: it would wait for one more block"
+    else
+        info "now: $until $(clock_of "$S_UNTIL"), in $(span "$S_FREE"): it would wait"
+    fi
+
+    for s in "${S_OURS[@]}"; do slots+=("$s"); rounds+=("$S_ROUND"); done
+    r=$S_ROUND
+    while [ "${#slots[@]}" -lt 7 ]; do
+        r=$((r + 1))
+        while read -r s; do slots+=("$s"); rounds+=("$r"); done < <(
+            for rank in "${S_RANKS[@]}"; do
+                printf '%s\n' "$((S_FIRST + (r - S_ROUND) * S_SEATS + $(expected_position "$r" "$S_SEATS" "$rank")))"
+            done | sort -n)
+    done
+    printf '\n     %s%-9s %-7s %-10s%s\n' "$C_B" "slot" "round" "free after" "$C_0"
+    for ((i = 0; i < 6; i++)); do
+        # Free for certain: after one more block, up to our next slot of the
+        # round or its end; or from the next round's first block up to our slot.
+        s=${slots[i]}; r=${rounds[i]}; after=0
+        if [ "${rounds[i + 1]}" = "$r" ]; then
+            free=$((slots[i + 1] - s - 1))
+        else
+            free=$((S_FIRST + (r - S_ROUND + 1) * S_SEATS - s - 1))
+            after=$((slots[i + 1] - S_FIRST - (rounds[i + 1] - S_ROUND) * S_SEATS))
+        fi
+        [ "$free" -ge "$after" ] || free=$after
+        # A block arrives up to about 3 s into its slot.
+        if [ $((free * SLOT_MS - 3000)) -ge "$NEED_MS" ]; then verdict="${C_OK}restart$C_0"; else verdict="too short"; fi
+        mark=' '; [ "$r" = "$S_ROUND" ] || mark='~'
+        printf '    %s%-9s %-7s %-10s %s\n' "$mark" "$(clock_of "$(slot_ms "$s")")" "$r" \
+            "$(span "$(((slots[i + 1] - s) * SLOT_MS))")" "$verdict"
+    done
+    printf '\n'
+    info "~ expected: votes can still change a round's order until its first block"
+}
+
+safe_die() { spin_close; die "$*"; }
+
+safe_wait() { # returns when a restart fits
+    local start tick=0 fails=0 text='Reading the forging order' said='' why key
+    start=$(now_ms); S_HEIGHT=0
+    while :; do
+        if [ $((tick % 10)) = 0 ]; then
+            if slots_read; then
+                fails=0
+                why=$(slots_refusal); [ -z "$why" ] || safe_die "$why"
+                slots_judge
+                if [ "$S_SAFE" = 1 ]; then
+                    if [ -n "$S_NEXT" ]; then text="next slot at"; else text="no slot before"; fi
+                    spin_done "Safe gap: $text $(clock_of "$S_UNTIL"), in $(span "$S_FREE")" "$(($(now_ms) - start))"
+                    return
+                fi
+            else
+                fails=$((fails + 1))
+                [ "$fails" -lt 10 ] || safe_die "the node API on 127.0.0.1:$API_PORT does not answer: nothing was restarted"
+            fi
+        fi
+        if [ "$S_HEIGHT" != 0 ]; then
+            S_FREE=$((S_UNTIL - $(now_ms)))
+            if [ "$S_OURTIP" = 1 ]; then key=own; text="Waiting for one more block on top of yours"
+            elif [ "$S_FREE" -le 0 ]; then key=block; text="Waiting for the next block"
+            elif [ "$S_FREE" -ge "$NEED_MS" ]; then key=late; text="Waiting for a current block"
+            elif [ -n "$S_NEXT" ]; then key=slot$S_NEXT; text="Waiting for a safe gap: next slot in $(span "$S_FREE")"
+            else key=round$S_ROUND; text="Waiting for the order of round $((S_ROUND + 1)), in $(span "$S_FREE")"; fi
+            if [ "$SPIN_TTY" = 0 ] && [ "$said" != "$key" ]; then said=$key; info "$text"; fi
+        fi
+        spin_line "$text" "$start"
+        tick=$((tick + 1)); sleep 0.1
+    done
+}
+
+# log_time ROLE SINCE_MS TEXT: when ROLE's journal first said TEXT (ms), or nothing.
+log_time() {
+    journalctl --user -u "$(unit_name "$1")" -o short-unix --no-pager --since "@$(($2 / 1000))" 2>/dev/null \
+        | awk -v since="$2" -v text="$3" '!at && $1 * 1000 >= since && index($0, text) { at = $1 * 1000 } END { if (at) printf "%.0f", at }'
+}
+
+safe_follow() { # safe_follow START_MS OLD_RELAY_PID: watch the restart to the end
+    local start=$1 old_pid=$2 since=$1 i=0 tick=0 at r height=0 hidden=0 pid forger_at=
+    local texts=("Stopping the node" "Loading the stored chain" "Syncing the missed blocks" "Starting the forger" "Waiting for the next block")
+    local done_texts=("Node stopped" "Stored chain loaded" "Missed blocks synced" "Forger started" "New block arrived")
+    local ends=("relay|: a relay of " "relay|Public API (HTTP) Server started" "relay|Blockchain 100% in sync" "forger|Forger Manager started")
+    while [ "$i" -lt 5 ]; do
+        if [ $((tick % 10)) = 9 ]; then
+            for r in relay forger; do
+                [ "$(systemctl --user is-active "$(unit_name "$r")" 2>/dev/null)" != failed ] \
+                    || safe_die "the $r did not start: root-control logs $r"
+            done
+            while [ "$i" -lt 4 ]; do
+                at=$(log_time "${ends[i]%%|*}" "$start" "${ends[i]#*|}")
+                [ -n "$at" ] || break
+                # The forger can be up before the relay's last line.
+                [ "$at" -ge "$since" ] || at=$since
+                spin_done "${done_texts[i]}" "$((at - since))"
+                since=$at; i=$((i + 1))
+            done
+            [ "$i" -lt 4 ] || [ -n "$forger_at" ] || forger_at=$since
+            pid=$(systemctl --user show -p MainPID --value "$(unit_name relay)" 2>/dev/null) || pid=0
+            if [ "${pid:-0}" != 0 ] && [ "$pid" != "$old_pid" ] && slots_read; then
+                slots_judge
+                # A log level above info hides the lines: then the API decides.
+                [ "$i" != 0 ] || hidden=1
+                if [ "$hidden" = 1 ] && [ "$i" -lt 4 ] && [ "$S_AGE" -lt $((2 * SLOT_MS)) ] \
+                    && [ "$(api_status | jq -r '.sync_status.synced // false')" = true ]; then
+                    since=$(now_ms); i=4; spin_done "Node restarted and synced" "$((since - start))"
+                fi
+                if [ "$i" = 4 ] && [ "$S_AGE" -lt $((2 * SLOT_MS)) ]; then
+                    if [ "$height" = 0 ]; then height=$S_HEIGHT
+                    elif [ "$S_HEIGHT" -gt "$height" ]; then
+                        at=$(now_ms); spin_done "${done_texts[4]}" "$((at - since))"; i=5; break
+                    fi
+                fi
+            fi
+            [ $(($(now_ms) - start)) -lt $((RECOVER_LIMIT * 1000)) ] \
+                || safe_die "not back after $(span $((RECOVER_LIMIT * 1000))): root-control status, root-control logs"
+        fi
+        spin_line "${texts[i]}" "$since"
+        tick=$((tick + 1)); sleep 0.1
+    done
+    spin_close
+    step "Node is live again after $(span "$(($(now_ms) - start))")${forger_at:+ (forger ready after $(span "$((forger_at - start))"))}"
+    if [ -n "$S_NEXT" ]; then info "next slot at $(clock_of "$S_UNTIL"), in $(span "$S_FREE")"
+    elif [ "${#S_OURS[@]}" -gt 0 ]; then info "next slot in round $((S_ROUND + 1)), not before $(clock_of "$S_UNTIL")"; fi
+}
+
+cmd_restart_safe() { # restart safe [dry]
+    local r start pid
+    case "${1:-}" in ''|dry) ;; *) die "usage: root-control restart safe [dry]" ;; esac
+    [ $# -le 1 ] || die "usage: root-control restart safe [dry]"
+    need_cmds jq curl sha256sum
+    [[ $RESTART_GAP =~ ^[1-9][0-9]{0,3}$ ]] || die "ROOT_CONTROL_RESTART_GAP needs seconds"
+    for r in relay forger; do
+        unit_exists "$r" || die "no $r service on this host: 'restart safe' needs the relay and the forger here"
+        unit_active "$r" || die "the $r is not running: use root-control start $r"
+    done
+    slots_open
+    if [ "${1:-}" = dry ]; then safe_plan; return; fi
+
+    step "Restart between slots"
+    trap 'spin_close; cleanup' EXIT
+    trap 'spin_close; info "cancelled: nothing was restarted"; exit 130' INT TERM
+    spin_open
+    safe_wait
+    pid=$(systemctl --user show -p MainPID --value "$(unit_name relay)")
+    trap 'spin_close; info "stopped watching: the restart goes on (root-control status)"; exit 130' INT TERM
+    start=$(now_ms)
+    # Handed to systemd as one job, so nothing here can leave it half done. Both
+    # stop together; the forger starts after the relay and waits for its sync.
+    systemctl --user restart --no-block "$(unit_name relay)" "$(unit_name forger)" \
+        || safe_die "systemd refused the restart: root-control status"
+    safe_follow "$start" "$pid"
+}
 
 # release_milestones TAG: verify TAG's join bundle (GPG-signed SHA256SUMS,
 # pinned hash where known) and set NEW_MILESTONES to its milestones.json.
@@ -1703,6 +2021,8 @@ Manage:
                               follow relay + forger logs (or one role); with LINES,
                               print the last LINES lines and exit
   start|stop|restart [relay|forger|all]
+  restart safe [dry]          restart relay + forger between your forging slots;
+                              dry shows the slots and restarts nothing
   upgrade [...]               the same as update core
   log-level [LEVEL] [--file|--all] [--no-restart]
                               show or set the log level (console = what logs

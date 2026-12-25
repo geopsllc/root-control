@@ -221,6 +221,7 @@ consensus keys off relay-only hosts.
 | `status [--doctor]` | Unit states, height, target, stage, synced, finalized height, genesis and chain id check, relay and forger status, signing record, and a doctor brief. The brief lists failures and warnings that aren't hidden, and leaves out UNKNOWN results: most are checks the doctor can't run as the node's user. `--doctor` prints the full doctor output |
 | `logs [relay\|forger] [LINES]` | Follows the logs live, like `tail -f`: with no role, the relay and forger logs in one stream; with a role, only that one. Every line starts with its role, `[relay]`, `[forger]` or `[systemd]` (coloured on a terminal), in place of the journal's date and host. Heartwood's own timestamp follows the label. Add a number to print the last LINES lines and exit instead. Reads the journal, or `~/.local/state/heartwood/<net>/*-current.log` without systemd |
 | `start\|stop\|restart [relay\|forger\|all]` | Start order is relay, then forger. Stop order is forger, then relay |
+| `restart safe [dry]` | Restarts the relay and the forger between your forging slots, then shows each startup step until new blocks arrive. `dry` shows the slots and restarts nothing (see Restart between slots) |
 | `update core [--tag TAG] [--backup-db] [--sync-wait S] [--rollback]` (or `upgrade`) | Does nothing if that release is already installed. Otherwise runs `heartwood update` and restarts the running roles, or with `--backup-db` stops the node, copies the database, updates and starts the relay, then the forger after sync (see Update) |
 | `backup [DIR]` | A 0600 tarball of the key files, `node-key.json`, `validators.json`, `app.json`, `peers.json`, `.env` and `crypto/`, written to `~/heartwood-backups` |
 | `log-level [LEVEL] [--file\|--all] [--no-restart]` | With no level, shows both levels. With a level, it sets the console level, which is what `logs` shows. `--file` sets instead the `-current.log` level, which the doctor reads; keep it at `info` or `debug`. `--all` sets both. It then offers to restart the running relay and forger so the level takes effect. Levels: debug, info, notice, warning, error, critical, alert, emergency |
@@ -236,6 +237,26 @@ The backup leaves out two things:
 
 Read the release announcement before running `update core`. It lists activation
 heights and store layout changes.
+
+### Restart between slots
+
+`rcontrol restart safe` restarts the relay and the forger at a moment when your
+validator has no forging slot coming up. It runs only when you type it.
+
+- **When it restarts:** the last block is current and not your own, and your
+  next slot is at least 60 seconds plus 2 slots away. A restart took 20 to 32
+  seconds on a small server. `ROOT_CONTROL_RESTART_GAP` changes the 60 seconds.
+- **What it counts on:** only the forging order of the current round, which the
+  relay reports and which no longer changes. Once your slot has passed, it
+  counts the time to the end of the round. The wait is usually under 2 minutes.
+- **When it refuses:** the relay or the forger isn't running on this host, the
+  API doesn't answer, the last block's producer isn't the one the order names,
+  or your validator has no seat.
+- **Ctrl+C:** before the restart it cancels. After it, it only stops watching.
+
+`rcontrol restart safe dry` lists your next slots and what it would do now, and
+restarts nothing. Slots of later rounds are marked `~`: they are expected, as
+votes can still change them.
 
 ## Files
 
@@ -269,7 +290,9 @@ Version 0.1, testnet only.
   relay and signing forger on `v0.1.0-testnet.7`; a real 0.1.7 to 0.2.0
   `update core` with the `milestones.json` swap in a throwaway home. `forger-enable` (with and
   without `--never-signed`) was run in a throwaway home with systemd stubbed.
-- **Not tested yet:** `forger-enable` starting a real first-time forger;
+  `restart safe dry` ran on a live validator, its slot calculation matched 599
+  of 599 forged blocks, and `restart safe` ran against a simulated node.
+- **Not tested yet:** `restart safe` on a live validator; `forger-enable` starting a real first-time forger;
   `update core` installing a new release, and `--rollback`; split hosts
   on a real network; and a reboot.
 
